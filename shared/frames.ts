@@ -22,6 +22,144 @@ export const DEFAULT_MAX_CONCURRENT_TRANSFERS = 2;
 export const DEFAULT_MAX_STAGED_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_PREVIEW_MAX_BYTES = 128 * 1024;
 export const MAX_REPLACE_MAPPING_IDS = 4096;
+export const MAX_WATCH_POLL_DIRS = 32;
+export const MAX_WATCH_POLL_WAIT_MS = 10_000;
+
+export interface NameMatchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+}
+
+export function createNameMatcher(query: string, options: NameMatchOptions): (name: string) => boolean {
+  if (!query) return () => true;
+  if (!options.regex && !options.wholeWord) {
+    if (options.caseSensitive) return (name) => name.includes(query);
+    const folded = query.toLowerCase();
+    return (name) => name.toLowerCase().includes(folded);
+  }
+
+  const source = options.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const flags = options.caseSensitive ? "u" : "iu";
+  if (options.regex) {
+    if (query.length > 256) throw new Error("Regular expression exceeds 256 characters");
+    try {
+      new RegExp(source, flags);
+    } catch {
+      throw new Error("Invalid regular expression");
+    }
+
+    const newGroup = (start: number) => ({
+      start, repeats: false, alternates: false, unbounded: 0, maxUnbounded: 0,
+    });
+    const groups = [newGroup(0)];
+    let closedGroup: (typeof groups)[number] | undefined;
+    let inClass = false;
+    let boundedChoices = 1;
+    let atomStart = 0;
+    let previousUnboundedEnd = -1;
+    let adjacentUnbounded = 0;
+    for (let i = 0; i < source.length; i += 1) {
+      const char = source[i];
+      if (char === "\\") {
+        if (!inClass) atomStart = i;
+        const escaped = source[++i];
+        if (!inClass && /[1-9k]/.test(escaped)) throw new Error("Backreferences are unsupported");
+        if (/[upP]/.test(escaped) && source[i + 1] === "{") i = source.indexOf("}", i + 2);
+        closedGroup = undefined;
+        continue;
+      }
+      if (inClass || char === "[") {
+        if (!inClass) atomStart = i;
+        inClass = char !== "]";
+        closedGroup = undefined;
+        continue;
+      }
+      const group = groups[groups.length - 1];
+      if (char === "(") {
+        if (source.startsWith("(?<=", i) || source.startsWith("(?<!", i)) {
+          throw new Error("Lookbehind is unsupported");
+        }
+        groups.push(newGroup(i));
+        closedGroup = undefined;
+        if (source[i + 1] === "?") {
+          i += source[i + 2] === "<" ? source.indexOf(">", i + 3) - i : 2;
+        }
+      } else if (char === ")") {
+        closedGroup = groups.pop()!;
+        const parent = groups[groups.length - 1];
+        atomStart = closedGroup.start;
+        parent.repeats ||= closedGroup.repeats;
+        parent.alternates ||= closedGroup.alternates;
+        parent.unbounded += Math.max(closedGroup.unbounded, closedGroup.maxUnbounded);
+        if (parent.unbounded > 4) throw new Error("Regular expression has too many unbounded repetitions");
+      } else {
+        const counted = char === "{" ? /^\{(\d+)(,\d*)?\}/.exec(source.slice(i)) : null;
+        if (counted || char === "*" || char === "+" || char === "?") {
+          const min = counted ? Number(counted[1]) : char === "+" ? 1 : 0;
+          const max = counted
+            ? counted[2] === undefined ? min : counted[2] === "," ? Infinity : Number(counted[2].slice(1))
+            : char === "?" ? 1 : Infinity;
+          if (closedGroup?.repeats || (closedGroup?.alternates && max > 1)) {
+            throw new Error("Quantified groups containing repetitions or alternatives are unsupported");
+          }
+          if (min > 1024 || (max !== Infinity && max > 1024)) {
+            throw new Error("Regular expression repetition bounds exceed 1024");
+          }
+          if (max !== Infinity) boundedChoices *= Math.min(256, max - min + 1);
+          if (boundedChoices > 65_536) {
+            throw new Error("Regular expression has too many repetition choices");
+          }
+          group.repeats = true;
+          if (counted) i += counted[0].length - 1;
+          if (source[i + 1] === "?") i += 1;
+          if (max === Infinity) {
+            group.unbounded += 1;
+            adjacentUnbounded = atomStart === previousUnboundedEnd ? adjacentUnbounded + 1 : 1;
+            previousUnboundedEnd = i + 1;
+            if (group.unbounded > 4 || adjacentUnbounded > 2) {
+              throw new Error("Regular expression has too many unbounded repetitions");
+            }
+          }
+        } else if (char === "|") {
+          group.alternates = true;
+          group.maxUnbounded = Math.max(group.unbounded, group.maxUnbounded);
+          group.unbounded = 0;
+        } else {
+          atomStart = i;
+        }
+        closedGroup = undefined;
+      }
+    }
+  }
+
+  if (!options.wholeWord) {
+    const pattern = new RegExp(source, flags);
+    return (name) => pattern.test(name);
+  }
+
+  const wordCharacters = "\\p{L}\\p{M}\\p{N}\\p{Pc}";
+  const word = new RegExp(`[${wordCharacters}]`, "u");
+  const start = `(?:^|[^${wordCharacters}]|(?=[^${wordCharacters}]))(?:${source})`;
+  const matchAtAllowedStart = new RegExp(start, flags);
+  const matchBeforeNonWord = new RegExp(`${start}(?![${wordCharacters}])`, flags);
+  return (name) => {
+    if (matchBeforeNonWord.test(name)) return true;
+    if (!matchAtAllowedStart.test(name)) return false;
+
+    // A match may also end after punctuation immediately before a word character.
+    // Constrain the remaining length so the regex can try alternate endings without lookbehind.
+    const characters = Array.from(name);
+    const suffixes: string[] = [];
+    for (let i = 1; i < characters.length; i += 1) {
+      if (!word.test(characters[i - 1]) && word.test(characters[i])) {
+        suffixes.push(`[\\s\\S]{${characters.length - i}}`);
+      }
+    }
+    return suffixes.length > 0 &&
+      new RegExp(`${start}(?=(?:${suffixes.join("|")})(?![\\s\\S]))`, flags).test(name);
+  };
+}
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 

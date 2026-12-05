@@ -701,7 +701,52 @@ export default function contribute(client: PluginClientContext) {
         location: "workspace",
       });
     }, [props.workspaceId]);
-    return <FilePortPanel {...props} onOpenComparePanel={handleOpenComparePanel} />;
+    const subscribeWorkspaceFile = useCallback((onFile: (path: string) => void) => {
+      // Paseo 0.18.1 does not declare the layout API.
+      const layoutClient = client as PluginClientContext & {
+        workspaceLayout?(workspaceId: string): {
+          get?: () => {
+            focusedTabId: string | null;
+            panes?: readonly { kind: string; activeTabId: string | null }[];
+            tabs: readonly { id: string; panelId: string; params?: { path?: unknown } }[];
+          };
+          subscribe?: (listener: () => void) => () => void;
+        };
+      };
+      try {
+        const layout = layoutClient.workspaceLayout?.(props.workspaceId);
+        if (typeof layout?.get !== "function" || typeof layout.subscribe !== "function") return;
+        let lastTabId: string | null = null;
+        let lastPath: string | null = null;
+        const update = () => {
+          const state = layout.get?.();
+          const fileTabs = state?.tabs.filter((tab) => tab.panelId === "paseo/file" &&
+            typeof tab.params?.path === "string" && tab.params.path.trim());
+          let file = fileTabs?.find((tab) => tab.id === state?.focusedTabId);
+          if (!file) {
+            for (const pane of state?.panes ?? []) {
+              if (pane.kind !== "main") continue;
+              file = fileTabs?.find((tab) => tab.id === pane.activeTabId);
+              if (file) break;
+            }
+          }
+          const path = file?.params?.path;
+          if (!file || typeof path !== "string" || !path) {
+            lastTabId = lastPath = null;
+            return;
+          }
+          if (file.id === lastTabId && path === lastPath) return;
+          lastTabId = file.id;
+          lastPath = path;
+          onFile(path);
+        };
+        update();
+        return layout.subscribe(update);
+      } catch {
+        return;
+      }
+    }, [props.workspaceId]);
+    return <FilePortPanel {...props} onOpenComparePanel={handleOpenComparePanel} subscribeWorkspaceFile={subscribeWorkspaceFile} />;
   }
 
   function BoundFolderComparePanel(props: PluginWorkspacePanelProps) {

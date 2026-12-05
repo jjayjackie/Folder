@@ -6,6 +6,7 @@ import * as contracts from "../../shared/contracts";
 import {
   BINARY_CHUNK_BYTES,
   canonicalJson,
+  createNameMatcher,
   decodeBase64,
   decodeUploadFrame,
   dirnameForFlavor,
@@ -39,6 +40,7 @@ test("all shared/contracts RPC definitions load cleanly under Paseo defineRpc lo
     rpcNames.push(rpc.name as string);
   }
   assert.ok(rpcNames.includes("dir.resolve-path"));
+  assert.ok(rpcNames.includes("dir.watch-poll"));
   assert.ok(rpcNames.includes("trash.preview-purge"));
   assert.ok(rpcNames.includes("download.prepare"));
   assert.equal(new Set(rpcNames).size, rpcNames.length, "Duplicate RPC wire names detected");
@@ -209,4 +211,46 @@ test("Markdown escaping, POSIX quoting, SSH host checks, SSH URIs, and byte form
     formatNativeFileMarkdownLink("C:\\Users\\bob\\My Proj\\app (main).ts", "win32"),
     "[open](file:///C:/Users/bob/My%20Proj/app%20%28main%29.ts)",
   );
+});
+
+test("createNameMatcher supports caseSensitive, wholeWord (including punctuation edges), and safe regexes", () => {
+  assert.equal(createNameMatcher("Foo", {})("my-foo.ts"), true);
+  assert.equal(createNameMatcher("Foo", { caseSensitive: true })("my-foo.ts"), false);
+  assert.equal(createNameMatcher("Foo", { caseSensitive: true })("my-Foo.ts"), true);
+
+  const wholeFoo = createNameMatcher("foo", { wholeWord: true });
+  assert.equal(wholeFoo("my-foo.ts"), true);
+  assert.equal(wholeFoo("foo"), true);
+  assert.equal(wholeFoo("foobar.ts"), false);
+  assert.equal(wholeFoo("bar_foo.ts"), false);
+
+  assert.equal(createNameMatcher(".ts", { wholeWord: true })("index.ts"), true);
+  assert.equal(createNameMatcher(".ts", { wholeWord: true })("index.tsx"), false);
+  assert.equal(createNameMatcher("foo-", { wholeWord: true })("foo-bar.ts"), true);
+  assert.equal(createNameMatcher("a", { wholeWord: true })("😀a"), true);
+
+  const dateRe = createNameMatcher("\\d+-\\d+-\\d+", { regex: true });
+  assert.equal(dateRe("backup-2026-12-05.log"), true);
+  assert.equal(dateRe("backup-latest.log"), false);
+  assert.equal(createNameMatcher(".*foo.*bar.*", { regex: true })("x_foo_y_bar_z.ts"), true);
+  assert.equal(createNameMatcher("foo|bar", { regex: true, caseSensitive: true })("FOO.ts"), false);
+  assert.equal(createNameMatcher("foo|bar", { regex: true, wholeWord: true })("my-bar.ts"), true);
+  assert.equal(createNameMatcher("foo|bar", { regex: true, wholeWord: true })("mybar.ts"), false);
+
+  for (const bad of [
+    "[unclosed",
+    "(?<=a)b",
+    "(?<!a)b",
+    "(a)\\1",
+    "(?<x>a)\\k<x>",
+    "(a+)+",
+    "((a+))+",
+    "(a|aa)+",
+    "a{1025}",
+    "a*a*a*b",
+    "a+-b+-c+-d+-e+",
+    "a".repeat(257),
+  ]) {
+    assert.throws(() => createNameMatcher(bad, { regex: true }), `Expected rejection for regex: ${bad}`);
+  }
 });

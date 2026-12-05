@@ -18,10 +18,10 @@ import {
   unlink,
   utimes,
 } from "node:fs/promises";
-import type { BigIntStats, Stats } from "node:fs";
+import { watch, type BigIntStats, type FSWatcher, type Stats } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { isUnsafeWindowsNamespace } from "../shared/frames";
+import { createNameMatcher, isUnsafeWindowsNamespace, type NameMatchOptions } from "../shared/frames";
 import {
   makeConflict,
   type ConflictPolicy,
@@ -280,10 +280,29 @@ export interface PublishResult {
 
 const MAX_LISTING_CACHE = 48;
 const MAX_CURSORS = 256;
+const MAX_DIRECTORY_WATCHERS = 64;
+
+interface DirectoryWatchState {
+  dir: string;
+  revision: string | null;
+  watchVersion: string | null;
+}
+
+interface DirectoryWatcher {
+  watcher: FSWatcher;
+  identity: string;
+  version: string;
+  lastUsedMs: number;
+  debounce?: ReturnType<typeof setTimeout>;
+}
 
 export class FilesystemService {
   readonly targetMutex = new KeyedMutex();
   private readonly listingCache = new Map<string, CachedListing>();
+  private readonly directoryWatchers = new Map<string, DirectoryWatcher>();
+  private readonly watchWaiters = new Set<(path?: string) => void>();
+  private readonly unsubscribeRevoke: () => void;
+  private disposed = false;
   private readonly cursors = new Map<
     string,
     { queryKey: string; sessionId: string; dir: string; offset: number; revision: string; expiresAtMs: number }
@@ -293,7 +312,125 @@ export class FilesystemService {
     private readonly roots: RootManager,
     private readonly journal: OperationJournal,
     private readonly getHostSettings: () => HostSettings,
-  ) {}
+  ) {
+    this.unsubscribeRevoke = roots.onRevoke(({ canonicalPath }) => {
+      this.listingCache.clear();
+      for (const path of this.directoryWatchers.keys()) {
+        if (isPathWithin(canonicalPath, path)) this.closeDirectoryWatcher(path);
+      }
+      for (const wake of this.watchWaiters) wake();
+    });
+  }
+
+  private closeDirectoryWatcher(path: string): void {
+    const state = this.directoryWatchers.get(path);
+    if (!state) return;
+    this.directoryWatchers.delete(path);
+    if (state.debounce) clearTimeout(state.debounce);
+    state.watcher.close();
+    this.invalidateDirectoryListing(path);
+  }
+
+  private invalidateDirectoryListing(path: string): void {
+    for (const [key, listing] of this.listingCache) {
+      if (listing.dir === path) this.listingCache.delete(key);
+    }
+    for (const wake of this.watchWaiters) wake(path);
+  }
+
+  private getDirectoryWatcher(path: string, st: BigIntStats): DirectoryWatcher | undefined {
+    if (this.disposed) return;
+    const now = Date.now();
+    const identity = `${st.dev}:${st.ino}`;
+    const existing = this.directoryWatchers.get(path);
+    if (existing?.identity === identity) {
+      existing.lastUsedMs = now;
+      return existing;
+    }
+    if (existing) this.closeDirectoryWatcher(path);
+    for (const [candidate, state] of this.directoryWatchers) {
+      if (now - state.lastUsedMs > 30_000) this.closeDirectoryWatcher(candidate);
+    }
+    if (this.directoryWatchers.size >= MAX_DIRECTORY_WATCHERS) return;
+    try {
+      const watcher = watch(path, { persistent: false });
+      const state: DirectoryWatcher = { watcher, identity, version: randomCap(), lastUsedMs: now };
+      this.directoryWatchers.set(path, state);
+      watcher.on("change", () => {
+        if (state.debounce || this.directoryWatchers.get(path) !== state) return;
+        state.debounce = setTimeout(() => {
+          state.debounce = undefined;
+          state.version = randomCap();
+          this.invalidateDirectoryListing(path);
+        }, 80);
+        state.debounce.unref();
+      });
+      const onClose = () => {
+        if (this.directoryWatchers.get(path) === state) this.closeDirectoryWatcher(path);
+      };
+      watcher.on("error", onClose);
+      watcher.on("close", onClose);
+      return state;
+    } catch {
+      // Some remote filesystems cannot be watched. The poll still checks directory revisions.
+      return undefined;
+    }
+  }
+
+  async watchPoll(input: {
+    session: string;
+    dirs: DirectoryWatchState[];
+    waitMs: number;
+  }): Promise<{ dirs: DirectoryWatchState[] }> {
+    const deadline = Date.now() + input.waitMs;
+    this.roots.requireSession(input.session);
+    while (!this.disposed) {
+      const paths = new Set<string>();
+      const dirs = await Promise.all(input.dirs.map(async ({ dir }): Promise<DirectoryWatchState> => {
+        const generation = this.roots.getGrantGeneration();
+        try {
+          const { targetDir, dirStat } = await this.resolveListingDirectory(input.session, dir);
+          if (generation === this.roots.getGrantGeneration() && !this.disposed) {
+            paths.add(targetDir);
+            return {
+              dir,
+              revision: formatRevision(dirStat),
+              watchVersion: this.getDirectoryWatcher(targetDir, dirStat)?.version ?? null,
+            };
+          }
+        } catch {
+          // A deleted, replaced or revoked directory has no accessible revision.
+        }
+        return { dir, revision: null, watchVersion: null };
+      }));
+      const remaining = deadline - Date.now();
+      if (this.disposed || remaining <= 0 || dirs.some((state, i) => (
+        state.revision !== input.dirs[i].revision || state.watchVersion !== input.dirs[i].watchVersion
+      ))) return { dirs };
+
+      await new Promise<void>((resolveWait) => {
+        const wake = (path?: string) => {
+          if (path !== undefined && !paths.has(path)) return;
+          clearTimeout(timer);
+          this.watchWaiters.delete(wake);
+          resolveWait();
+        };
+        const timer = setTimeout(wake, Math.min(remaining, 1000));
+        timer.unref?.();
+        this.watchWaiters.add(wake);
+      });
+    }
+    return { dirs: [] };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.unsubscribeRevoke();
+    for (const path of this.directoryWatchers.keys()) this.closeDirectoryWatcher(path);
+    for (const wake of this.watchWaiters) wake();
+    this.listingCache.clear();
+    this.cursors.clear();
+  }
 
   async buildEntry(
     session: SessionRecord,
@@ -526,25 +663,8 @@ export class FilesystemService {
     return { status: "ok", directory };
   }
 
-  async listDirectory(input: {
-    session: string;
-    dir: string;
-    cursor?: string;
-    limit: number;
-    hidden: boolean;
-    sort: SortField;
-    direction: SortDirection;
-    filter?: string;
-    exactName?: string;
-    bypassCache?: boolean;
-  }): Promise<{
-    directory: DirectoryContext;
-    items: FileEntry[];
-    nextCursor: string | null;
-    totalVisible: number;
-    revision: string;
-  }> {
-    const { session, handle } = this.roots.requireHandle(input.session, input.dir);
+  private async resolveListingDirectory(sessionId: string, dir: string) {
+    const { session, handle } = this.roots.requireHandle(sessionId, dir);
     let targetDir: string;
     if (handle.isSymlink) {
       // Verify BOTH the symlink's own parent confinement/root identity AND the resolved target's confinement/root identity!
@@ -564,7 +684,34 @@ export class FilesystemService {
     if (!dirStat.isDirectory()) {
       throw new Error("Target handle is not a directory");
     }
+    return { session, authorizingRoot, targetDir, dirStat };
+  }
+
+  async listDirectory(input: {
+    session: string;
+    dir: string;
+    cursor?: string;
+    limit: number;
+    hidden: boolean;
+    sort: SortField;
+    direction: SortDirection;
+    filter?: string;
+    exactName?: string;
+    bypassCache?: boolean;
+  } & NameMatchOptions): Promise<{
+    directory: DirectoryContext;
+    items: FileEntry[];
+    nextCursor: string | null;
+    totalVisible: number;
+    revision: string;
+    watchVersion?: string | null;
+  }> {
+    const generation = this.roots.getGrantGeneration();
+    const { session, authorizingRoot, targetDir, dirStat } = await this.resolveListingDirectory(input.session, input.dir);
     const revision = formatRevision(dirStat);
+    const watchVersion = !input.exactName && generation === this.roots.getGrantGeneration()
+      ? this.getDirectoryWatcher(targetDir, dirStat)?.version ?? null
+      : null;
     const directory = await this.roots.buildDirectoryContext(session, authorizingRoot, targetDir, targetDir);
 
     // O(1) exact-child lookup for expired-session recovery (avoids enumerating huge directories or cap eviction).
@@ -592,8 +739,12 @@ export class FilesystemService {
       };
     }
 
-    const needle = input.filter?.trim().toLowerCase() ?? "";
-    const queryKey = `${session.sessionId}|${targetDir}|${revision}|${input.hidden ? "1" : "0"}|${input.sort}|${input.direction}|${needle}`;
+    const query = input.filter?.trim() ?? "";
+    const matchesName = createNameMatcher(query, input);
+    const queryKey = JSON.stringify([
+      session.sessionId, targetDir, revision, input.hidden, input.sort, input.direction,
+      query, Boolean(input.caseSensitive), Boolean(input.wholeWord), Boolean(input.regex),
+    ]);
 
     let startOffset = 0;
     if (input.cursor) {
@@ -611,7 +762,7 @@ export class FilesystemService {
       const rawItems: RawListedItem[] = [];
       for (const name of rawNames) {
         if (!input.hidden && name.startsWith(".")) continue;
-        if (needle && !name.toLowerCase().includes(needle)) continue;
+        if (!matchesName(name)) continue;
         const childPath = join(targetDir, name);
         if (this.roots.isExcludedInternalPath(childPath, name)) continue;
         const childStat = await statOptional(childPath).catch(() => null);
@@ -662,7 +813,9 @@ export class FilesystemService {
         items: rawItems,
         expiresAtMs: Date.now() + 60_000,
       };
-      this.listingCache.set(queryKey, cached);
+      if ((this.directoryWatchers.get(targetDir)?.version ?? null) === watchVersion && generation === this.roots.getGrantGeneration()) {
+        this.listingCache.set(queryKey, cached);
+      }
     }
 
     const slice = cached.items.slice(startOffset, startOffset + input.limit);
@@ -697,6 +850,7 @@ export class FilesystemService {
       nextCursor,
       totalVisible: cached.items.length,
       revision,
+      watchVersion,
     };
   }
 

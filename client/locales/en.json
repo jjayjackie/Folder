@@ -54,6 +54,10 @@
     "editPath": "Edit path",
     "collapsedParents": "Show parent folders",
     "filterPlaceholder": "Filter current folder (/)…",
+    "matchCase": "Match Case",
+    "matchWholeWord": "Match Whole Word",
+    "matchRegex": "Use Regular Expression",
+    "invalidRegex": "Invalid or unsupported regular expression.",
     "searchRecursive": "Search under folder",
     "searchPlaceholder": "Search filenames recursively…",
     "trash": "Trash",
@@ -249,7 +253,8 @@
     "cancel": "Cancel",
     "namePlaceholder": "Enter name…",
     "confirmPermanentDeleteTitle": "Confirm permanent delete",
-    "confirmPermanentDeleteBody": "Permanently delete “{{name}}” without moving it to Trash? This cannot be undone."
+    "confirmPermanentDeleteBody": "Permanently delete “{{name}}” without moving it to Trash? This cannot be undone.",
+    "confirmPermanentDeleteBatchBody": "Permanently delete {{count}} items without moving them to Trash? This cannot be undone."
   },
   "common": {
     "loading": "Loading…",

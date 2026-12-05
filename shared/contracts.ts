@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { MAX_REPLACE_MAPPING_IDS } from "./frames";
+import { MAX_REPLACE_MAPPING_IDS, MAX_WATCH_POLL_DIRS, MAX_WATCH_POLL_WAIT_MS } from "./frames";
 import {
   Base64PayloadSchema,
   CapSchema,
@@ -142,6 +142,18 @@ export const dirResolvePath = defineRpc({
   }),
 });
 
+const nameMatchOptions = {
+  caseSensitive: z.boolean().optional(),
+  wholeWord: z.boolean().optional(),
+  regex: z.boolean().optional(),
+};
+
+const directoryWatchState = z.strictObject({
+  dir: CapSchema,
+  revision: RevSchema.nullable(),
+  watchVersion: z.string().max(256).nullable(),
+});
+
 export const dirList = defineRpc({
   name: "dir.list",
   input: z.strictObject({
@@ -153,6 +165,7 @@ export const dirList = defineRpc({
     sort: SortFieldSchema.default("name"),
     direction: SortDirectionSchema.default("asc"),
     filter: z.string().max(256).optional(),
+    ...nameMatchOptions,
     exactName: NameSchema.optional(),
     bypassCache: z.boolean().default(false),
   }),
@@ -162,6 +175,19 @@ export const dirList = defineRpc({
     nextCursor: z.string().max(256).nullable(),
     totalVisible: z.number().int().nonnegative(),
     revision: RevSchema,
+    watchVersion: z.string().max(256).nullable().optional(),
+  }),
+});
+
+export const dirWatchPoll = defineRpc({
+  name: "dir.watch-poll",
+  input: z.strictObject({
+    session: CapSchema,
+    dirs: z.array(directoryWatchState).min(1).max(MAX_WATCH_POLL_DIRS),
+    waitMs: z.number().int().min(0).max(MAX_WATCH_POLL_WAIT_MS).default(MAX_WATCH_POLL_WAIT_MS),
+  }),
+  output: z.strictObject({
+    dirs: z.array(directoryWatchState).max(MAX_WATCH_POLL_DIRS),
   }),
 });
 
@@ -256,6 +282,7 @@ export const searchStart = defineRpc({
     session: CapSchema,
     dir: CapSchema,
     query: z.string().min(1).max(256),
+    ...nameMatchOptions,
     hidden: z.boolean().default(false),
     op: OpIdSchema,
   }),

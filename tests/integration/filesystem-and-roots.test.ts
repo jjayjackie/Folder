@@ -2124,3 +2124,59 @@ test("Same-host cross-workspace entryCopy and entryMove succeed via sourceSessio
     await fx.cleanup();
   }
 });
+
+test("dir.list/search.start match flags and dir.watch-poll detects external create and removed dirs", async () => {
+  const fx = await createIsolatedFixture();
+  try {
+    const subDir = join(fx.wsDir, "sub");
+    await mkdir(subDir, { recursive: true });
+    await writeFile(join(fx.wsDir, "App.ts"), "1", "utf8");
+    await writeFile(join(fx.wsDir, "other-app.ts"), "2", "utf8");
+    await writeFile(join(fx.wsDir, "my-app.tsx"), "3", "utf8");
+    await writeFile(join(fx.wsDir, "2026-12-05.log"), "4", "utf8");
+
+    const opened = await fx.service.openSession("wks_demo");
+    const base = { session: opened.session, dir: opened.initialDir.dir, limit: 50, hidden: false, sort: "name" as const, direction: "asc" as const };
+    const initial = await fx.service.fs.listDirectory(base);
+
+    const csList = await fx.service.fs.listDirectory({ ...base, filter: "App", caseSensitive: true });
+    assert.deepEqual(csList.items.map((i) => i.name), ["App.ts"]);
+
+    const wwList = await fx.service.fs.listDirectory({ ...base, filter: ".ts", wholeWord: true });
+    assert.deepEqual(wwList.items.map((i) => i.name).sort(), ["App.ts", "other-app.ts"]);
+
+    await assert.rejects(() => fx.service.fs.listDirectory({ ...base, filter: "(a+)+", regex: true }));
+
+    const searchJob = await fx.service.jobs.startSearch({
+      session: opened.session, dir: opened.initialDir.dir, query: "\\d+-\\d+-\\d+\\.log$", regex: true, hidden: false, op: randomUUID(),
+    });
+    let st = fx.service.jobs.getStatus({ session: opened.session, jobId: searchJob.jobId, limit: 50 });
+    for (let i = 0; i < 100 && st.status === "running"; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      st = fx.service.jobs.getStatus({ session: opened.session, jobId: searchJob.jobId, limit: 50 });
+    }
+    assert.deepEqual(st.searchHits?.map((h) => h.entry.name), ["2026-12-05.log"]);
+
+    const pollCreate = fx.service.fs.watchPoll({
+      session: opened.session,
+      dirs: [{ dir: opened.initialDir.dir, revision: initial.revision, watchVersion: initial.watchVersion ?? null }],
+      waitMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    await writeFile(join(fx.wsDir, "created-externally.txt"), "hi", "utf8");
+    const afterCreate = await pollCreate;
+    assert.equal(afterCreate.dirs[0].revision !== initial.revision || afterCreate.dirs[0].watchVersion !== (initial.watchVersion ?? null), true);
+
+    const subEntry = initial.items.find((i) => i.name === "sub")!;
+    const subList = await fx.service.fs.listDirectory({ ...base, dir: subEntry.id });
+    await rm(subDir, { recursive: true, force: true });
+    const afterRemove = await fx.service.fs.watchPoll({
+      session: opened.session,
+      dirs: [{ dir: subEntry.id, revision: subList.revision, watchVersion: subList.watchVersion ?? null }],
+      waitMs: 2000,
+    });
+    assert.equal(afterRemove.dirs[0].revision, null);
+  } finally {
+    await fx.cleanup();
+  }
+});

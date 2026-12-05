@@ -10,6 +10,7 @@ import {
   dirParent,
   dirResolve,
   dirResolvePath,
+  dirWatchPoll,
   downloadBegin,
   downloadClose,
   downloadPrepare,
@@ -154,6 +155,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(dirList, async (input) => {
     await ensureReady();
     return service.fs.listDirectory(input);
+  });
+  server.handle(dirWatchPoll, async (input) => {
+    await ensureReady();
+    return service.fs.watchPoll(input);
   });
   server.handle(entryStat, async ({ session, entry }) => {
     await ensureReady();

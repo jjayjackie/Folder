@@ -1,5 +1,6 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { createNameMatcher, type NameMatchOptions } from "../shared/frames";
 import {
   boundWireText,
   makeConflict,
@@ -130,7 +131,8 @@ export class JobManager {
     query: string;
     hidden: boolean;
     op: string;
-  }): Promise<{ jobId: string }> {
+  } & NameMatchOptions): Promise<{ jobId: string }> {
+    const matchesName = createNameMatcher(input.query.trim(), input);
     const { session, handle } = this.roots.requireHandle(input.session, input.dir);
     await this.roots.assertConfinedNoSymlinkAncestors(session, handle.lexicalPath, { allowFinalSymlink: true });
     const startDir = await realpath(handle.lexicalPath);
@@ -165,7 +167,6 @@ export class JobManager {
     };
     this.jobs.set(jobId, job);
 
-    const needle = input.query.trim().toLowerCase();
     const settings = this.getHostSettings();
     const maxEntries = settings.maxRecursiveEntries;
     const maxDepth = settings.maxPathSegments;
@@ -219,7 +220,7 @@ export class JobManager {
                 childStat.dev !== startDev || (resolvedChild !== resolvedStart && linuxMounts.has(resolvedChild));
               if (isNestedMount) continue;
 
-              if (name.toLowerCase().includes(needle)) {
+              if (matchesName(name)) {
                 const entry = await this.fsService.buildEntry(session, authorizingRoot.rootId, fullPath, childStat);
                 const rel = relative(startDir, fullPath).split(sep).join("/");
                 job.searchHits.push({

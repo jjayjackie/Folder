@@ -11541,3 +11541,45 @@ test("Round 7 P1 fixes: private startup status channel immune to shell clear, ca
   );
   assert.ok(winTabFallbackOpts && winTabFallbackOpts.startupStatusMode === "marker");
 });
+
+test("multi-select DOM modifiers, keyboard extend/select-all, ~ path expansion, and paseo/file layout parsing", async () => {
+  const { web } = await loadClientModules({ withLocalStorage: true });
+  assert.deepEqual(web.readSelectionModifiers({}, { ctrlKey: true, metaKey: false, shiftKey: true }), { toggle: true, range: true });
+  assert.deepEqual(web.readSelectionModifiers({ nativeEvent: { detail: 0 } }, { ctrlKey: true, metaKey: false, shiftKey: true }), { toggle: false, range: false });
+
+  const rowListeners = new Map<string, (ev: unknown) => void>();
+  const rowEl = { addEventListener: (t: string, fn: (ev: unknown) => void) => { rowListeners.set(t, fn); }, removeEventListener: (t: string) => { rowListeners.delete(t); } };
+  let preventedShift = false;
+  let capturedMods: unknown = null;
+  const detachRow = web.attachRowWebHandlers(rowEl, { onMouseDownModifiers: (keys) => { capturedMods = keys; } });
+  rowListeners.get("mousedown")?.({ button: 0, shiftKey: true, ctrlKey: false, metaKey: true, target: null, preventDefault: () => { preventedShift = true; }, stopPropagation: () => {}, clientX: 0, clientY: 0 });
+  detachRow();
+  assert.equal(preventedShift, true);
+  assert.deepEqual(capturedMods, { ctrlKey: false, metaKey: true, shiftKey: true });
+
+  const keyListeners = new Map<string, (ev: unknown) => void>();
+  const treeEl = { addEventListener: (t: string, fn: (ev: unknown) => void) => { keyListeners.set(t, fn); }, removeEventListener: (t: string) => { keyListeners.delete(t); } };
+  const moves: Array<[number, boolean]> = [];
+  let selectedAll = 0;
+  const noop = () => {};
+  const detachKeys = web.attachTreeKeyboardHandler(treeEl, {
+    onMove: (delta, extend) => { moves.push([delta, extend]); }, onSelectAll: () => { selectedAll += 1; },
+    onEnter: noop, onParent: noop, onRename: noop, onDelete: noop, onOpenMenu: noop, onFocusFilter: noop,
+    onCopy: noop, onCut: noop, hasInternalClipboard: () => false, onPaste: noop, onCopyPath: noop, onEscape: noop,
+  });
+  keyListeners.get("keydown")?.({ key: "ArrowDown", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false, preventDefault: noop });
+  keyListeners.get("keydown")?.({ key: "a", shiftKey: false, ctrlKey: true, metaKey: false, altKey: false, preventDefault: noop });
+  detachKeys();
+  assert.deepEqual(moves, [[1, true]]);
+  assert.equal(selectedAll, 1);
+
+  assert.equal(web.resolveWorkspaceTabFilePath("~/repo/file.md#L5", "/srv/ws", "posix", "/home/alice"), "/home/alice/repo/file.md");
+  assert.equal(web.resolveWorkspaceTabFilePath("~\\repo\\file.md", "D:\\ws", "win32", "C:\\Users\\alice"), "C:\\Users\\alice\\repo\\file.md");
+  const snap = web.extractActiveFileFromWorkspaceLayoutJson(JSON.stringify({
+    state: { layoutByWorkspace: { "srv:wks": { focusedPaneId: "p_agent", root: { kind: "group", group: { children: [
+      { kind: "pane", pane: { id: "p_agent", activeTabId: "t_a", tabs: [{ id: "t_a", panelId: "paseo/agent" }] } },
+      { kind: "pane", pane: { id: "p_file", activeTabId: "t_f", tabs: [{ id: "t_f", panelId: "paseo/file", params: { path: "~/repo/README.md" } }] } },
+    ] } } } } },
+  }), "srv", "wks");
+  assert.equal(snap.filePath, "~/repo/README.md");
+});

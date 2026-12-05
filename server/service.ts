@@ -680,6 +680,7 @@ export class FilePortService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.fs.dispose();
     if (this.termStartupSweepTimer) {
       clearTimeout(this.termStartupSweepTimer);
       this.termStartupSweepTimer = null;

@@ -1,10 +1,13 @@
 import { Platform } from "react-native";
 import {
+  areRemotePrefixesEqual,
   decodeBase64,
+  dirnameForFlavor,
   DOWNLOAD_BLOB_LIMIT_BYTES,
   isSafeSshHost,
   isSafeSshUser,
   isValidSegmentName,
+  matchRemotePrefix,
   MAX_REPLACE_MAPPING_IDS,
 } from "../shared/frames";
 import type {
@@ -388,13 +391,74 @@ interface KeyboardEventLike {
   target?: EventTargetLike | null;
 }
 
-interface MouseEventLike {
+export type SelectionModifierKeys = Pick<KeyboardEventLike, "ctrlKey" | "metaKey" | "shiftKey">;
+
+interface MouseEventLike extends Partial<SelectionModifierKeys> {
   preventDefault(): void;
   stopPropagation(): void;
   clientX: number;
   clientY: number;
   button?: number;
   target?: EventTargetLike | null;
+}
+
+export interface SelectionModifiers {
+  toggle: boolean;
+  range: boolean;
+}
+
+export function readSelectionModifiers(event: unknown, mouseDown?: SelectionModifierKeys): SelectionModifiers {
+  type PressKeys = Partial<KeyboardEventLike> & { detail?: number };
+  const press = event as PressKeys & { nativeEvent?: PressKeys };
+  const keys = press.nativeEvent ?? press;
+  const fallback = keys.key || keys.detail === 0 ? undefined : mouseDown;
+  return {
+    toggle: Boolean((keys.ctrlKey ?? press.ctrlKey ?? fallback?.ctrlKey) ||
+      (keys.metaKey ?? press.metaKey ?? fallback?.metaKey)),
+    range: Boolean(keys.shiftKey ?? press.shiftKey ?? fallback?.shiftKey),
+  };
+}
+
+export function startVisiblePolling(run: (isVisible: () => boolean) => Promise<number>): () => void {
+  const doc = Platform.OS === "web"
+    ? (globalThis as { document?: EventTargetLike & { hidden?: boolean } }).document
+    : undefined;
+  const win = globalThis as unknown as Partial<EventTargetLike>;
+  let stopped = false;
+  let running = false;
+  let wakeRequested = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const isVisible = () => !stopped && !doc?.hidden;
+
+  const poll = async () => {
+    if (!isVisible() || running) return;
+    running = true;
+    wakeRequested = false;
+    let delay = 1000;
+    try {
+      delay = await run(isVisible);
+    } catch {
+      // Retry after a temporary disconnect.
+    } finally {
+      running = false;
+      if (isVisible()) timer = setTimeout(poll, wakeRequested ? 0 : delay);
+    }
+  };
+  const wake = () => {
+    clearTimeout(timer);
+    if (running) wakeRequested = true;
+    else void poll();
+  };
+
+  doc?.addEventListener?.("visibilitychange", wake);
+  win.addEventListener?.("focus", wake);
+  wake();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    doc?.removeEventListener?.("visibilitychange", wake);
+    win.removeEventListener?.("focus", wake);
+  };
 }
 
 interface WheelEventLike {
@@ -1139,12 +1203,6 @@ function readInternalDragPayloadFromEvent(ev: DragEventLike): InternalDragPayloa
   return null;
 }
 
-function normalizeComparablePath(raw: string): string {
-  const trimmed = raw.trim().replaceAll("\\", "/");
-  const stripped = trimmed.replace(/\/+$/, "");
-  return stripped.length > 0 ? stripped : "/";
-}
-
 /**
  * Pure guard deciding whether `payload` can meaningfully and safely drop into `(targetHostId, targetDirPath)`:
  * - Rejects dropping onto the exact same parent directory on the same host (no-op)
@@ -1158,15 +1216,9 @@ export function canDropInternalPayload(
 ): boolean {
   if (!payload || payload.entries.length === 0) return false;
   if (payload.sourceHostId !== targetHostId) return true;
-  const normTarget = normalizeComparablePath(targetDirPath);
-  const normSrcParent = normalizeComparablePath(payload.sourceParentPath);
-  if (normSrcParent === normTarget) return false;
-  for (const entry of payload.entries) {
-    const normEntry = normalizeComparablePath(entry.displayPath);
-    if (normTarget === normEntry) return false;
-    if (normTarget.startsWith(`${normEntry}/`)) return false;
-  }
-  return true;
+  const flavor = /^[A-Za-z]:[\\/]|^\\\\/.test(targetDirPath) ? "win32" : "posix";
+  return !payload.entries.some((entry) => matchRemotePrefix(entry.displayPath, targetDirPath, flavor).matched) &&
+    payload.entries.some((entry) => !areRemotePrefixesEqual(dirnameForFlavor(entry.displayPath, flavor), targetDirPath, flavor));
 }
 
 function hasDesktopFiles(dt: DragEventLike["dataTransfer"]): boolean {
@@ -1575,6 +1627,7 @@ export function attachRowWebHandlers(
   node: unknown,
   handlers: {
     onContextMenu?(coords: { x: number; y: number }): void;
+    onMouseDownModifiers?(keys: SelectionModifierKeys): void;
     onDragHoverChange?(hovered: boolean): void;
     onHoverChange?(hovered: boolean): void;
     getDragPayload?(): InternalDragPayload | null;
@@ -1603,6 +1656,17 @@ export function attachRowWebHandlers(
     ev.preventDefault();
     ev.stopPropagation();
     handlers.onContextMenu({ x: ev.clientX, y: ev.clientY });
+  };
+
+  const onMouseDown = (raw: unknown) => {
+    const ev = raw as MouseEventLike;
+    if (ev.button !== 0 || isEditableElement(ev.target)) return;
+    if (ev.shiftKey) ev.preventDefault();
+    handlers.onMouseDownModifiers?.({
+      ctrlKey: Boolean(ev.ctrlKey),
+      metaKey: Boolean(ev.metaKey),
+      shiftKey: Boolean(ev.shiftKey),
+    });
   };
 
   const onDragStart = (raw: unknown) => {
@@ -1662,6 +1726,7 @@ export function attachRowWebHandlers(
   if (handlers.onContextMenu) {
     el.addEventListener("contextmenu", onCtx);
   }
+  el.addEventListener("mousedown", onMouseDown, true);
   if (isDraggable) {
     el.addEventListener("dragstart", onDragStart);
     el.addEventListener("dragend", onDragEnd);
@@ -1675,6 +1740,7 @@ export function attachRowWebHandlers(
     el.addEventListener("pointerleave", onLeave);
   }
   return () => {
+    el.removeEventListener("mousedown", onMouseDown, true);
     if (handlers.onContextMenu) {
       el.removeEventListener("contextmenu", onCtx);
     }
@@ -1694,7 +1760,8 @@ export function attachRowWebHandlers(
 }
 
 export interface TreeKeyboardCallbacks {
-  onMove(delta: -1 | 1): void;
+  onMove(delta: -1 | 1, extend: boolean): void;
+  onSelectAll?(): void;
   onEnter(): void;
   onOpenToSide?(): void;
   onRevealInExplorer?(): void;
@@ -1733,13 +1800,16 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
 
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
-      cb.onMove(1);
+      cb.onMove(1, ev.shiftKey);
     } else if (ev.key === "ArrowUp" && ev.altKey) {
       ev.preventDefault();
       cb.onParent();
     } else if (ev.key === "ArrowUp") {
       ev.preventDefault();
-      cb.onMove(-1);
+      cb.onMove(-1, ev.shiftKey);
+    } else if (mod && !ev.shiftKey && !ev.altKey && lower === "a" && cb.onSelectAll) {
+      ev.preventDefault();
+      cb.onSelectAll();
     } else if (ev.key === "Enter" && mod) {
       ev.preventDefault();
       (cb.onOpenToSide ?? cb.onEnter)();
@@ -1764,6 +1834,9 @@ export function attachTreeKeyboardHandler(node: unknown, cb: TreeKeyboardCallbac
     } else if (ev.altKey && (ev.shiftKey || ev.metaKey) && lower === "r" && cb.onRevealInExplorer) {
       ev.preventDefault();
       cb.onRevealInExplorer();
+    } else if (ev.altKey && !ev.shiftKey && ev.metaKey && lower === "c") {
+      ev.preventDefault();
+      cb.onCopyPath();
     } else if (ev.altKey && ev.shiftKey && !mod && lower === "c") {
       ev.preventDefault();
       cb.onCopyPath();
@@ -4432,6 +4505,7 @@ export function resolveWorkspaceTabFilePath(
   rawPath: string,
   workspaceRootPath: string | null,
   flavor: PlatformFlavor = "posix",
+  homePath: string | null = null,
 ): string | null {
   let clean = rawPath.trim();
   if (!clean) return null;
@@ -4439,6 +4513,14 @@ export function resolveWorkspaceTabFilePath(
   // so filenames containing literal `#` characters (e.g. `report#final.md`) remain intact!
   clean = clean.replace(/#(?:L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|line=\d+(?:-\d+)?)$/i, "");
   if (!clean) return null;
+  let basePath = workspaceRootPath;
+  if (clean === "~" || clean.startsWith("~/") || (flavor === "win32" && clean.startsWith("~\\"))) {
+    if (!homePath) return null;
+    const relative = clean.slice(2).replace(/^\/+/, "");
+    if (!relative) return homePath;
+    basePath = homePath;
+    clean = `./${relative}`;
+  }
 
   const isWinAbs = /^[a-zA-Z]:[\\/]/.test(clean) || clean.startsWith("\\\\");
   const isPosixAbs = clean.startsWith("/");
@@ -4450,7 +4532,7 @@ export function resolveWorkspaceTabFilePath(
     return collapsed.length > 1 ? collapsed.replace(/\/+$/, "") : collapsed;
   }
 
-  if (!workspaceRootPath) return null;
+  if (!basePath) return null;
   const relSegments = clean
     .replaceAll("\\", "/")
     .split("/")
@@ -4459,15 +4541,18 @@ export function resolveWorkspaceTabFilePath(
     return null;
   }
   if (flavor === "win32") {
-    const root = workspaceRootPath.replaceAll("/", "\\").replace(/\\+$/, "");
+    const root = basePath.replaceAll("/", "\\").replace(/\\+$/, "");
     return `${root}\\${relSegments.join("\\")}`;
   }
-  const root = workspaceRootPath.replaceAll("\\", "/").replace(/\/+$/, "");
+  const root = basePath.replaceAll("\\", "/").replace(/\/+$/, "");
   return `${root || ""}/${relSegments.join("/")}`;
 }
 
 interface PersistedWorkspaceTabLike {
   tabId?: unknown;
+  id?: unknown;
+  panelId?: unknown;
+  params?: { path?: unknown } | null;
   target?: {
     kind?: unknown;
     path?: unknown;
@@ -4477,6 +4562,7 @@ interface PersistedWorkspaceTabLike {
 interface PersistedWorkspacePaneLike {
   id?: unknown;
   focusedTabId?: unknown;
+  activeTabId?: unknown;
   tabs?: PersistedWorkspaceTabLike[];
   hidden?: unknown;
 }
@@ -4508,13 +4594,11 @@ function collectVisiblePanesFromLayoutNode(
 }
 
 function readFocusedFileFromPane(pane: PersistedWorkspacePaneLike): { tabId: string; path: string } | null {
-  const focusedId = typeof pane.focusedTabId === "string" ? pane.focusedTabId : null;
-  if (!focusedId || !Array.isArray(pane.tabs)) return null;
-  const tab = pane.tabs.find((t) => t && t.tabId === focusedId);
-  if (tab?.target?.kind === "file" && typeof tab.target.path === "string" && tab.target.path.trim().length > 0) {
-    return { tabId: focusedId, path: tab.target.path.trim() };
-  }
-  return null;
+  const focusedId = pane.focusedTabId ?? pane.activeTabId;
+  if (typeof focusedId !== "string" || !focusedId || !Array.isArray(pane.tabs)) return null;
+  const tab = pane.tabs.find((candidate) => (candidate?.tabId ?? candidate?.id) === focusedId);
+  const path = tab?.panelId === "paseo/file" ? tab.params?.path : tab?.target?.kind === "file" ? tab.target.path : null;
+  return typeof path === "string" && path.trim() ? { tabId: focusedId, path: path.trim() } : null;
 }
 
 export interface ActiveWorkspaceFileSnapshot {

@@ -54,6 +54,10 @@
     "editPath": "编辑路径",
     "collapsedParents": "查看已折叠的上级目录",
     "filterPlaceholder": "过滤当前目录（/）…",
+    "matchCase": "区分大小写",
+    "matchWholeWord": "全字匹配",
+    "matchRegex": "使用正则表达式",
+    "invalidRegex": "正则表达式无效或不受支持。",
     "searchRecursive": "在目录下递归搜索",
     "searchPlaceholder": "按文件名递归搜索…",
     "trash": "回收站",
@@ -249,7 +253,8 @@
     "cancel": "取消",
     "namePlaceholder": "请输入名称…",
     "confirmPermanentDeleteTitle": "确认永久删除",
-    "confirmPermanentDeleteBody": "确定要永久删除“{{name}}”（不经过回收站）吗？此操作不可撤销。"
+    "confirmPermanentDeleteBody": "确定要永久删除“{{name}}”（不经过回收站）吗？此操作不可撤销。",
+    "confirmPermanentDeleteBatchBody": "确定要永久删除 {{count}} 项（不经过回收站）吗？此操作不可撤销。"
   },
   "common": {
     "loading": "加载中…",

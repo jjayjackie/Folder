@@ -18,6 +18,7 @@ import {
   dirList,
   dirParent,
   dirResolvePath,
+  dirWatchPoll,
   entryCopy,
   entryCreate,
   entryDeletePermanent,
@@ -35,7 +36,16 @@ import {
   sessionOpen,
   trashPut,
 } from "../shared/contracts";
-import { dirnameForFlavor, formatByteSize, formatNativeFileMarkdownLink, matchRemotePrefix } from "../shared/frames";
+import {
+  areRemotePrefixesEqual,
+  createNameMatcher,
+  dirnameForFlavor,
+  formatByteSize,
+  formatNativeFileMarkdownLink,
+  matchRemotePrefix,
+  MAX_WATCH_POLL_DIRS,
+  type NameMatchOptions,
+} from "../shared/frames";
 import {
   DEFAULT_PANEL_TAB_STATE,
   deviceSettingsDefinition,
@@ -106,12 +116,15 @@ import {
   notifyWorkspaceFsMutated,
   pickLocalFiles,
   readAsyncSystemClipboard,
+  readHostCapabilitiesMeta,
+  readSelectionModifiers,
   readStoredJson,
   rememberHostCapabilitiesMeta,
   resolveEntryVisual,
   resolveWorkspaceTabFilePath,
   scrollElementIntoViewNearest,
   setSharedFileClipboard,
+  startVisiblePolling,
   subscribeActiveWorkspaceFile,
   subscribeDesktopMappingsChanged,
   subscribeSharedFileClipboard,
@@ -124,15 +137,12 @@ import {
   type ExtractedClipboardPayload,
   type InternalDragPayload,
   type RegisteredDesktopHostBridge,
+  type SelectionModifierKeys,
+  type SelectionModifiers,
   type SharedFileClipboardState,
 } from "./web";
 
 const PARENT_DROP_TARGET_ID = "__fileport_parent_drop__";
-
-function normalizePathForCompare(raw: string): string {
-  const trimmed = raw.trim().replaceAll("\\", "/").replace(/\/+$/, "");
-  return trimmed.length > 0 ? trimmed : "/";
-}
 
 /**
  * Returns true when at least one enabled saved/auto-materialized local mount mapping on the active
@@ -172,6 +182,61 @@ interface ExpandedDirBranch {
   nextCursor: string | null;
   branchGen: number;
   querySig: string;
+  watch?: DirectoryWatchStamp;
+}
+
+interface DirectoryWatchStamp {
+  revision: string | null;
+  watchVersion: string | null;
+}
+
+interface SelectableEntry {
+  entry: FileEntry;
+  parentPath: string;
+  parentCap: string;
+}
+
+function pruneSelectedDescendants(selection: SelectableEntry[], flavor: PlatformFlavor): SelectableEntry[] {
+  const folders = selection.filter(({ entry }) => entry.kind === "directory");
+  return selection.filter(({ entry }) => !folders.some(({ entry: folder }) => (
+    matchRemotePrefix(folder.displayPath, entry.displayPath, flavor).relativeSegments.length > 0
+  )));
+}
+
+function invalidNamePattern(text: string, options: NameMatchOptions): boolean {
+  try {
+    createNameMatcher(text.trim(), options);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function NameMatchToggles({ theme, options, setOptions }: {
+  theme: PluginWorkspacePanelProps["theme"];
+  options: NameMatchOptions;
+  setOptions: (options: NameMatchOptions) => void;
+}) {
+  const { t } = useTranslation(messages);
+  const c = theme.colors;
+  const toggles = [
+    { key: "caseSensitive", text: "Aa", label: t("toolbar.matchCase") },
+    { key: "wholeWord", text: "W", label: t("toolbar.matchWholeWord") },
+    { key: "regex", text: ".*", label: t("toolbar.matchRegex") },
+  ] as const;
+  return toggles.map(({ key, text, label }) => (
+    <Pressable
+      key={key}
+      ref={(node) => { attachElementTitle(node, label); }}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected: Boolean(options[key]) }}
+      onPress={() => setOptions({ ...options, [key]: !options[key] })}
+      style={{ borderRadius: 4, paddingHorizontal: 5, paddingVertical: 3, backgroundColor: options[key] ? c.surface2 : "transparent" }}
+    >
+      <Text style={{ color: options[key] ? c.accent : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{text}</Text>
+    </Pressable>
+  ));
 }
 
 interface InlineCreateState {
@@ -494,7 +559,7 @@ function TreeRow({
   theme: PluginWorkspacePanelProps["theme"];
   menuButtonLabel: string;
   linkKindLabel?: string;
-  onSelect(): void;
+  onSelect(modifiers?: SelectionModifiers): void;
   onToggleExpand?(): void;
   onActivate(): void;
   onOpenMenuAt(coords?: { x: number; y: number }): void;
@@ -506,6 +571,7 @@ function TreeRow({
   const tx = useText(theme);
   const rowRef = useRef<unknown>(null);
   const lastTapRef = useRef<number>(0);
+  const mouseDownModifiersRef = useRef<SelectionModifierKeys | undefined>(undefined);
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
   const visual = useMemo(
@@ -514,14 +580,12 @@ function TreeRow({
   );
 
   const handlersRef = useRef({
-    onSelect,
     onOpenMenuAt,
     onDragHoverChange,
     getDragPayload,
     canAcceptInternalDrop,
   });
   handlersRef.current = {
-    onSelect,
     onOpenMenuAt,
     onDragHoverChange,
     getDragPayload,
@@ -533,8 +597,10 @@ function TreeRow({
   useEffect(() => {
     attachElementTitle(rowRef.current, entry.displayPath);
     return attachRowWebHandlers(rowRef.current, {
+      onMouseDownModifiers: (keys) => {
+        mouseDownModifiersRef.current = keys;
+      },
       onContextMenu: (coords) => {
-        handlersRef.current.onSelect();
         handlersRef.current.onOpenMenuAt(coords);
       },
       onDragHoverChange: isDropTarget
@@ -557,11 +623,17 @@ function TreeRow({
     return () => clearTimeout(timer);
   }, [scrollIntoViewSeq, selected]);
 
-  const handlePress = () => {
+  const handlePress = (event: unknown) => {
+    const modifiers = readSelectionModifiers(event, mouseDownModifiersRef.current);
+    mouseDownModifiersRef.current = undefined;
+    onSelect(modifiers);
+    if (modifiers.range || modifiers.toggle) {
+      lastTapRef.current = 0;
+      return;
+    }
     const now = Date.now();
     const isDouble = now - lastTapRef.current < 320;
     lastTapRef.current = now;
-    onSelect();
     if (isFolderLike) {
       if (isDouble) {
         onActivate();
@@ -582,9 +654,9 @@ function TreeRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={entry.name}
+        accessibilityState={{ selected }}
         onPress={handlePress}
         onLongPress={() => {
-          onSelect();
           onOpenMenuAt();
         }}
         style={({ pressed }) => ({
@@ -664,7 +736,6 @@ function TreeRow({
             accessibilityLabel={menuButtonLabel}
             onPress={(e) => {
               e.stopPropagation?.();
-              onSelect();
               onOpenMenuAt();
             }}
             hitSlop={6}
@@ -685,7 +756,11 @@ export function FilePortPanel({
   workspaceId,
   tab,
   onOpenComparePanel,
-}: PluginWorkspacePanelProps & { onOpenComparePanel?: () => void }) {
+  subscribeWorkspaceFile,
+}: PluginWorkspacePanelProps & {
+  onOpenComparePanel?: () => void;
+  subscribeWorkspaceFile?: (onFile: (path: string) => void) => (() => void) | undefined;
+}) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const tx = useText(theme);
@@ -711,6 +786,7 @@ export function FilePortPanel({
   // RPC bindings (100% zero pairing!)
   const callSessionOpen = useRpc(sessionOpen);
   const callDirList = useRpc(dirList);
+  const callDirWatchPoll = useRpc(dirWatchPoll);
   const callDirParent = useRpc(dirParent);
   const callDirResolvePath = useRpc(dirResolvePath);
   const callRootsOpen = useRpc(rootsOpen);
@@ -779,6 +855,7 @@ export function FilePortPanel({
   const branchRefreshSeqRef = useRef<Map<string, number>>(new Map());
   const currentDirPathRef = useRef<string | null>(null);
   const currentDirCapRef = useRef<string | null>(null);
+  const currentDirWatchRef = useRef<DirectoryWatchStamp | null>(null);
   const uploadRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyRefreshPathsRef = useRef<Set<string>>(new Set());
   const autoExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -877,15 +954,23 @@ export function FilePortPanel({
 
   const [filterText, setFilterText] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+  const [filterOptions, setFilterOptions] = useState<NameMatchOptions>({});
+  const filterInvalid = useMemo(() => invalidNamePattern(filterText, filterOptions), [filterText, filterOptions]);
+  const viewSignature = JSON.stringify([showHidden, sortField, sortDirection, filterText.trim(), filterOptions]);
 
-  const viewQueryRef = useRef({ showHidden, sortField, sortDirection, filterText });
-  viewQueryRef.current = { showHidden, sortField, sortDirection, filterText };
+  const viewQueryRef = useRef({ showHidden, sortField, sortDirection, filterText, filterOptions, filterInvalid, viewSignature });
+  viewQueryRef.current = { showHidden, sortField, sortDirection, filterText, filterOptions, filterInvalid, viewSignature };
   const loadedViewSigRef = useRef<string | null>(null);
 
   // Selection, inline editing, cross-workspace compare source & inspector
-  const [selectedEntry, setSelectedEntry] = useState<FileEntry | null>(null);
-  const [selectedParentPath, setSelectedParentPath] = useState<string | null>(null);
-  const [selectedParentCap, setSelectedParentCap] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const selectionAnchorRef = useRef<string | null>(null);
+  const selectOnly = useCallback((path: string | null) => {
+    selectionAnchorRef.current = path;
+    setFocusedPath(path);
+    setSelectedPaths(path === null ? new Set() : new Set([path]));
+  }, []);
   const compareSource = useSharedCompareSource();
   const [scrollTarget, setScrollTarget] = useState<{ path: string; seq: number } | null>(null);
   const scrollTargetSeqRef = useRef(0);
@@ -929,10 +1014,7 @@ export function FilePortPanel({
   const [toolbarMenuOpen, setToolbarMenuOpen] = useState(false);
   const [rootsMenuOpen, setRootsMenuOpen] = useState(false);
   const [grantPrompt, setGrantPrompt] = useState<ParentGrantPrompt | null>(null);
-  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<{
-    entry: FileEntry;
-    parentPath: string;
-  } | null>(null);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<SelectableEntry[] | null>(null);
   const [deletingPermanent, setDeletingPermanent] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [transfersOpen, setTransfersOpen] = useState(false);
@@ -1104,6 +1186,8 @@ export function FilePortPanel({
   // Recursive search state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchOptions, setSearchOptions] = useState<NameMatchOptions>({});
+  const searchInvalid = useMemo(() => invalidNamePattern(searchQuery, searchOptions), [searchQuery, searchOptions]);
   const [searchJobId, setSearchJobId] = useState<string | null>(null);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searchNextCursor, setSearchNextCursor] = useState<string | null>(null);
@@ -1119,6 +1203,142 @@ export function FilePortPanel({
   const searchLoadingMoreRef = useRef(false);
   const searchLoadedCountRef = useRef(0);
   searchLoadedCountRef.current = searchHits.length;
+
+  // Flatten root + expanded child branches into VS Code-style visible tree rows
+  const visibleNodes = useMemo<VisibleTreeNode[]>(() => {
+    if (!currentDir) return [];
+    const out: VisibleTreeNode[] = [];
+
+    const appendCreateRowIfHere = (dirPath: string, depth: number) => {
+      if (inlineCreate && inlineCreate.parentPath === dirPath) {
+        out.push({
+          kind: "inline-create",
+          key: `create:${dirPath}:${inlineCreate.kind}`,
+          createKind: inlineCreate.kind,
+          depth,
+          parentPath: dirPath,
+          parentCap: inlineCreate.parentCap,
+        });
+      }
+    };
+
+    const walk = (list: FileEntry[], parentPath: string, parentCap: string, depth: number) => {
+      appendCreateRowIfHere(parentPath, depth);
+      for (const entry of list) {
+        const folderLike = isFolderLikeEntry(entry);
+        const branch = folderLike ? expandedDirs[entry.displayPath] : undefined;
+        out.push({
+          kind: "entry",
+          key: entry.displayPath,
+          entry,
+          depth,
+          parentPath,
+          parentCap,
+          isFolderLike: folderLike,
+          isExpanded: Boolean(branch),
+        });
+        if (branch) {
+          if (branch.loading) {
+            out.push({
+              kind: "loading",
+              key: `loading:${entry.displayPath}`,
+              depth: depth + 1,
+            });
+          } else {
+            walk(branch.items, branch.displayPath, branch.dirCap, depth + 1);
+            if (branch.nextCursor) {
+              out.push({
+                kind: "load-more-branch",
+                key: `more:${entry.displayPath}`,
+                dirPath: branch.displayPath,
+                dirCap: branch.dirCap,
+                cursor: branch.nextCursor,
+                depth: depth + 1,
+                loading: Boolean(branch.loadingMore),
+              });
+            }
+          }
+        }
+      }
+    };
+
+    walk(entries, currentDir.displayPath, currentDir.dir, 0);
+    return out;
+  }, [currentDir, entries, expandedDirs, inlineCreate]);
+
+  const flatSelectableNodes = useMemo(
+    () => visibleNodes.filter((n): n is Extract<VisibleTreeNode, { kind: "entry" }> => n.kind === "entry"),
+    [visibleNodes],
+  );
+
+  const showingSearchResults = searchOpen && (searchHits.length > 0 || searchMeta.running);
+  useEffect(() => {
+    if (showingSearchResults) return;
+    const visiblePaths = new Set(flatSelectableNodes.map(({ entry }) => entry.displayPath));
+    setSelectedPaths((prev) => {
+      const remaining = [...prev].filter((path) => visiblePaths.has(path));
+      return remaining.length === prev.size ? prev : new Set(remaining);
+    });
+    setFocusedPath((prev) => prev && !visiblePaths.has(prev) ? null : prev);
+    const anchor = selectionAnchorRef.current;
+    if (anchor && !visiblePaths.has(anchor)) selectionAnchorRef.current = null;
+  }, [flatSelectableNodes, showingSearchResults]);
+
+  const selectableRows = useMemo<SelectableEntry[]>(() => showingSearchResults
+    ? searchHits.map(({ entry, parentDisplayPath, parentCap }) => ({ entry, parentPath: parentDisplayPath, parentCap }))
+    : flatSelectableNodes, [flatSelectableNodes, searchHits, showingSearchResults]);
+  const selectedRows = useMemo(
+    () => selectableRows.filter(({ entry }) => selectedPaths.has(entry.displayPath)),
+    [selectableRows, selectedPaths],
+  );
+  const focusedRow = selectedRows.find(({ entry }) => entry.displayPath === focusedPath) ?? selectedRows[0];
+  const selectedEntry = focusedRow?.entry ?? null;
+  const selectedParentPath = focusedRow?.parentPath ?? null;
+  const selectedParentCap = focusedRow?.parentCap ?? null;
+  const pathFlavor = capabilities?.pathFlavor ?? "posix";
+  const batchSelection = useMemo(() => pruneSelectedDescendants(selectedRows, pathFlavor), [pathFlavor, selectedRows]);
+
+  const selectRow = useCallback((path: string, modifiers?: SelectionModifiers) => {
+    if (modifiers?.range) {
+      const fromPath = selectionAnchorRef.current ?? focusedPath;
+      const from = selectableRows.findIndex(({ entry }) => entry.displayPath === fromPath);
+      const to = selectableRows.findIndex(({ entry }) => entry.displayPath === path);
+      if (from >= 0 && to >= 0) {
+        selectionAnchorRef.current = fromPath;
+        setFocusedPath(path);
+        const range = selectableRows.slice(Math.min(from, to), Math.max(from, to) + 1)
+          .map(({ entry }) => entry.displayPath);
+        setSelectedPaths((prev) => new Set(modifiers.toggle ? [...prev, ...range] : range));
+        return;
+      }
+    }
+    if (modifiers?.toggle) {
+      selectionAnchorRef.current = path;
+      setFocusedPath(path);
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(path)) next.add(path);
+        return next;
+      });
+      return;
+    }
+    selectOnly(path);
+  }, [focusedPath, selectableRows, selectOnly]);
+
+  const dragSelection = (row: SelectableEntry): InternalDragPayload | null => {
+    if (!sessionId) return null;
+    const path = row.entry.displayPath;
+    const rows = selectedPaths.has(path) ? batchSelection : [row];
+    if (!selectedPaths.has(path)) selectOnly(path);
+    return {
+      sourceHostId: host.id,
+      sourceHostLabel: host.label,
+      sourceWorkspaceId: workspaceId,
+      sourceSession: sessionId,
+      sourceParentPath: row.parentPath,
+      entries: rows.map(({ entry }) => entry),
+    };
+  };
 
   const containerRef = useRef<unknown>(null);
   const treeBgRef = useRef<unknown>(null);
@@ -1144,6 +1364,18 @@ export function FilePortPanel({
     }
   }, [host.id, prefRememberRecents, prefsReady, rootsMenuOpen]);
 
+  const readDirectoryPages = useCallback(async (input: Parameters<typeof callDirList>[0], minItems: number) => {
+    const first = await callDirList(input);
+    const items = [...first.items];
+    let next = first.nextCursor;
+    while (items.length < minItems && next) {
+      const page = await callDirList({ ...input, cursor: next, bypassCache: false });
+      items.push(...page.items);
+      next = page.nextCursor;
+    }
+    return { ...first, items, nextCursor: next };
+  }, [callDirList]);
+
   const loadDirectory = useCallback(
     async (
       sess: string,
@@ -1155,16 +1387,17 @@ export function FilePortPanel({
         bypassCache?: boolean;
         revealSeq?: number;
         isRefresh?: boolean;
+        silent?: boolean;
       } = {},
     ): Promise<{ directory: DirectoryContext; items: FileEntry[] } | null> => {
       if (options.revealSeq !== undefined && (!autoRevealRef.current || options.revealSeq !== revealSeqRef.current)) {
         return null;
       }
-      const gen = ++loadGenRef.current;
+      const gen = options.silent ? loadGenRef.current : ++loadGenRef.current;
       if (!options.append && !options.isRefresh) {
         navGenRef.current += 1;
       }
-      if (!options.append && options.revealSeq === undefined) {
+      if (!options.append && !options.silent && options.revealSeq === undefined) {
         revealSeqRef.current += 1;
       }
       const {
@@ -1172,13 +1405,17 @@ export function FilePortPanel({
         sortField: reqSort,
         sortDirection: reqDirection,
         filterText: reqFilterRaw,
+        filterOptions: reqFilterOptions,
+        filterInvalid: reqFilterInvalid,
+        viewSignature: reqSig,
       } = viewQueryRef.current;
-      const reqFilter = reqFilterRaw.trim();
-      const reqSig = `${reqHidden}|${reqSort}|${reqDirection}|${reqFilter}`;
-      setLoading(true);
-      setErrorMsg(null);
+      const reqFilter = reqFilterInvalid ? "" : reqFilterRaw.trim();
+      if (!options.silent) {
+        setLoading(true);
+        setErrorMsg(null);
+      }
       try {
-        const res = await callDirList({
+        const res = await readDirectoryPages({
           session: sess,
           dir: dirCap,
           cursor: options.cursor,
@@ -1187,11 +1424,13 @@ export function FilePortPanel({
           sort: reqSort,
           direction: reqDirection,
           filter: reqFilter || undefined,
+          ...reqFilterOptions,
           bypassCache: options.bypassCache,
-        });
+        }, options.isRefresh ? entriesRef.current.length : 0);
         if (
           !mountedRef.current ||
           gen !== loadGenRef.current ||
+          (options.silent && viewQueryRef.current.viewSignature !== reqSig) ||
           sess !== activeSessionRef.current ||
           (options.revealSeq !== undefined && (!autoRevealRef.current || options.revealSeq !== revealSeqRef.current))
         ) {
@@ -1200,6 +1439,9 @@ export function FilePortPanel({
         const prevDirPath = currentDirPathRef.current;
         currentDirPathRef.current = res.directory.displayPath;
         currentDirCapRef.current = res.directory.dir;
+        if (!options.append) {
+          currentDirWatchRef.current = { revision: res.revision, watchVersion: res.watchVersion ?? null };
+        }
         loadedViewSigRef.current = reqSig;
         setCurrentDir(res.directory);
         setEntries((prev) => {
@@ -1216,15 +1458,11 @@ export function FilePortPanel({
             setExpandedDirs({});
             setRenamingNode(null);
             setInlineCreate(null);
+            selectOnly(null);
           }
-          setSelectedEntry((prevSel) => {
-            if (!prevSel || prevDirPath !== res.directory.displayPath) return null;
-            return res.items.find((item) => item.displayPath === prevSel.displayPath) ?? null;
-          });
-          setSelectedParentPath(res.directory.displayPath);
-          setSelectedParentCap(res.directory.dir);
         }
 
+        if (options.silent) return { directory: res.directory, items: res.items };
         recordRecentPath(res.directory.displayPath);
         setTabState(
           userToggledViewRef.current
@@ -1254,7 +1492,7 @@ export function FilePortPanel({
         return { directory: res.directory, items: res.items };
       } catch (error) {
         if (
-          mountedRef.current &&
+          !options.silent && mountedRef.current &&
           gen === loadGenRef.current &&
           (options.revealSeq === undefined || (autoRevealRef.current && options.revealSeq === revealSeqRef.current))
         ) {
@@ -1262,16 +1500,17 @@ export function FilePortPanel({
         }
         return null;
       } finally {
-        if (mountedRef.current && gen === loadGenRef.current) {
+        if (!options.silent && mountedRef.current && gen === loadGenRef.current) {
           setLoading(false);
         }
       }
     },
     [
       autoReveal,
-      callDirList,
       historyIndex,
+      readDirectoryPages,
       recordRecentPath,
+      selectOnly,
       setTabState,
     ],
   );
@@ -1282,7 +1521,7 @@ export function FilePortPanel({
   const refreshBranchOrRoot = useCallback(
     async (
       targetParentPath?: string | null,
-      guard?: { expectedSession?: string; expectedNavGen?: number },
+      guard?: { expectedSession?: string; expectedNavGen?: number; silent?: boolean },
     ) => {
       if (!sessionId || !currentDir) return;
       if (activeSessionRef.current !== sessionId) return;
@@ -1290,17 +1529,20 @@ export function FilePortPanel({
       if (guard?.expectedNavGen !== undefined && navGenRef.current !== guard.expectedNavGen) return;
       if (currentDirPathRef.current !== currentDir.displayPath) return;
 
-      if (targetParentPath && targetParentPath !== currentDir.displayPath) {
-        const branch = expandedDirsRef.current[targetParentPath];
+      if (targetParentPath && !areRemotePrefixesEqual(targetParentPath, currentDir.displayPath, pathFlavor)) {
+        const branchKey = expandedDirsRef.current[targetParentPath] ? targetParentPath :
+          Object.keys(expandedDirsRef.current).find((key) => expandedDirsRef.current[key].displayPath === targetParentPath);
+        if (!branchKey) return;
+        const branch = expandedDirsRef.current[branchKey];
         if (!branch) return;
         const reqSession = sessionId;
         const reqQuerySig = `${showHidden}|${sortField}|${sortDirection}`;
         const expectedDirPath = currentDir.displayPath;
         const reqNavGen = navGenRef.current;
         const refreshSeq = ++branchGenCounterRef.current;
-        branchRefreshSeqRef.current.set(targetParentPath, refreshSeq);
+        branchRefreshSeqRef.current.set(branchKey, refreshSeq);
         try {
-          const res = await callDirList({
+          const res = await readDirectoryPages({
             session: reqSession,
             dir: branch.dirCap,
             limit: 200,
@@ -1308,19 +1550,22 @@ export function FilePortPanel({
             sort: sortField,
             direction: sortDirection,
             bypassCache: true,
-          });
+          }, branch.items.length);
           if (
             mountedRef.current &&
             activeSessionRef.current === reqSession &&
             currentDirPathRef.current === expectedDirPath &&
-            branchRefreshSeqRef.current.get(targetParentPath) === refreshSeq
+            navGenRef.current === reqNavGen &&
+            branchRefreshSeqRef.current.get(branchKey) === refreshSeq &&
+            expandedDirsRef.current[branchKey]?.querySig === reqQuerySig
           ) {
+            const watch = { revision: res.revision, watchVersion: res.watchVersion ?? null };
             setExpandedDirs((prev) => {
-              const cur = prev[targetParentPath];
+              const cur = prev[branchKey];
               if (!cur || cur.querySig !== reqQuerySig) return prev;
               return {
                 ...prev,
-                [targetParentPath]: {
+                [branchKey]: {
                   dirCap: res.directory.dir,
                   displayPath: res.directory.displayPath,
                   loading: false,
@@ -1329,9 +1574,11 @@ export function FilePortPanel({
                   nextCursor: res.nextCursor,
                   branchGen: ++branchGenCounterRef.current,
                   querySig: reqQuerySig,
+                  watch,
                 },
               };
             });
+            return watch;
           }
           return;
         } catch {
@@ -1341,15 +1588,19 @@ export function FilePortPanel({
             activeSessionRef.current !== reqSession ||
             currentDirPathRef.current !== expectedDirPath ||
             navGenRef.current !== reqNavGen ||
-            branchRefreshSeqRef.current.get(targetParentPath) !== refreshSeq
+            branchRefreshSeqRef.current.get(branchKey) !== refreshSeq ||
+            guard?.silent
           ) {
             return;
           }
         }
       }
-      await loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true, isRefresh: true });
+      const loaded = await loadDirectory(sessionId, currentDir.dir, {
+        pushHistory: false, bypassCache: true, isRefresh: true, silent: guard?.silent,
+      });
+      return loaded ? currentDirWatchRef.current ?? undefined : undefined;
     },
-    [callDirList, currentDir, loadDirectory, sessionId, showHidden, sortDirection, sortField],
+    [currentDir, loadDirectory, pathFlavor, readDirectoryPages, sessionId, showHidden, sortDirection, sortField],
   );
 
   const toggleExpandDir = useCallback(
@@ -1416,6 +1667,7 @@ export function FilePortPanel({
               nextCursor: res.nextCursor,
               branchGen: openGen,
               querySig: reqQuerySig,
+              watch: { revision: res.revision, watchVersion: res.watchVersion ?? null },
             },
           };
         });
@@ -1481,6 +1733,7 @@ export function FilePortPanel({
           return {
             ...prev,
             [dirPath]: {
+              ...cur,
               dirCap: res.directory.dir,
               displayPath: res.directory.displayPath,
               loading: false,
@@ -1512,10 +1765,10 @@ export function FilePortPanel({
     loadGenRef.current += 1;
     navGenRef.current += 1;
     loadedViewSigRef.current = null;
+    currentDirWatchRef.current = null;
     setLoading(true);
     setErrorMsg(null);
-    setSelectedEntry(null);
-    setSelectedParentPath(null);
+    selectOnly(null);
     branchRefreshSeqRef.current.clear();
     setExpandedDirs({});
     void (async () => {
@@ -1567,14 +1820,13 @@ export function FilePortPanel({
   // Reload current directory & collapse stale expansions whenever view preferences/filters diverge
   // from what was last loaded (including async devicePrefs resolving mid-sessionOpen!).
   const currentDirCap = currentDir?.dir ?? null;
-  const desiredViewSig = `${showHidden}|${sortField}|${sortDirection}|${filterText.trim()}`;
   useEffect(() => {
-    if (!sessionId || !currentDirCap) return;
-    if (loadedViewSigRef.current === desiredViewSig) return;
+    if (!sessionId || !currentDirCap || filterInvalid) return;
+    if (loadedViewSigRef.current === viewSignature) return;
     branchRefreshSeqRef.current.clear();
     setExpandedDirs({});
     void loadDirectory(sessionId, currentDirCap, { pushHistory: false });
-  }, [currentDirCap, desiredViewSig, loadDirectory, sessionId]);
+  }, [currentDirCap, filterInvalid, loadDirectory, sessionId, viewSignature]);
 
   // Inspect & preview selected entry when wide inspector pane is visible.
   useEffect(() => {
@@ -1617,9 +1869,8 @@ export function FilePortPanel({
 
   const refreshCurrent = useCallback(() => {
     if (!sessionId || !currentDir) return;
-    setExpandedDirs({});
-    void loadDirectory(sessionId, currentDir.dir, { pushHistory: false, bypassCache: true });
-  }, [currentDir, loadDirectory, sessionId]);
+    void refreshBranchOrRoot();
+  }, [currentDir, refreshBranchOrRoot, sessionId]);
 
   const refreshCurrentRef = useRef(refreshCurrent);
   refreshCurrentRef.current = refreshCurrent;
@@ -1637,6 +1888,83 @@ export function FilePortPanel({
 
   const expandedDirsRef = useRef(expandedDirs);
   expandedDirsRef.current = expandedDirs;
+  const watchPollRef = useRef({ callDirWatchPoll, filterInvalid, loading, refreshBranchOrRoot });
+  watchPollRef.current = { callDirWatchPoll, filterInvalid, loading, refreshBranchOrRoot };
+
+  useEffect(() => {
+    let branchOffset = 0;
+    return startVisiblePolling(async (isVisible) => {
+      const session = activeSessionRef.current;
+      const dir = currentDirCapRef.current;
+      const stamp = currentDirWatchRef.current;
+      const navGen = navGenRef.current;
+      const runtime = watchPollRef.current;
+      if (!session || !dir || !stamp || runtime.loading || runtime.filterInvalid) return 300;
+
+      const branches = Object.entries(expandedDirsRef.current).flatMap(([key, branch]) =>
+        branch.watch && !branch.loading ? [{ key, dir: branch.dirCap, stamp: branch.watch }] : []);
+      const branchLimit = MAX_WATCH_POLL_DIRS - 1;
+      if (branchOffset >= branches.length) branchOffset = 0;
+      const batch = [
+        { key: null, dir, stamp },
+        ...branches.slice(branchOffset, branchOffset + branchLimit),
+      ];
+      branchOffset += branchLimit;
+      const result = await runtime.callDirWatchPoll({
+        session,
+        dirs: batch.map((item) => ({ dir: item.dir, ...item.stamp })),
+        waitMs: branches.length > branchLimit ? 750 : 2000,
+      });
+      const isCurrent = () => isVisible() &&
+        activeSessionRef.current === session &&
+        currentDirCapRef.current === dir &&
+        navGenRef.current === navGen &&
+        !watchPollRef.current.loading && !watchPollRef.current.filterInvalid;
+      const guard = { expectedSession: session, expectedNavGen: navGen, silent: true };
+      let refreshFailed = false;
+      const refresh = async (key: string | null, baseline: DirectoryWatchStamp) => {
+        const stamp = await watchPollRef.current.refreshBranchOrRoot(key, guard);
+        if (!stamp || (stamp.revision === baseline.revision && stamp.watchVersion === baseline.watchVersion)) {
+          refreshFailed = true;
+        }
+      };
+      for (const [i, before] of batch.entries()) {
+        if (!isCurrent()) break;
+        const after = result.dirs[i];
+        if (!after || after.dir !== before.dir ||
+          (after.revision === before.stamp.revision && after.watchVersion === before.stamp.watchVersion)) continue;
+        if (before.key === null) {
+          if (currentDirWatchRef.current !== before.stamp) continue;
+          if (after.revision === null) {
+            currentDirWatchRef.current = { revision: null, watchVersion: null };
+            setEntries([]);
+            setNextCursor(null);
+            setExpandedDirs({});
+            selectOnly(null);
+          } else {
+            await refresh(null, before.stamp);
+          }
+          continue;
+        }
+        const branch = expandedDirsRef.current[before.key];
+        if (branch?.watch !== before.stamp) continue;
+        if (after.revision === null) {
+          const key = before.key;
+          setExpandedDirs((prev) => {
+            if (prev[key]?.watch !== before.stamp) return prev;
+            const next = { ...prev };
+            for (const path of Object.keys(next)) {
+              if (path === key || path.startsWith(`${key}/`) || path.startsWith(`${key}\\`)) delete next[path];
+            }
+            return next;
+          });
+        } else {
+          await refresh(before.key, before.stamp);
+        }
+      }
+      return refreshFailed ? 1000 : 80;
+    });
+  }, [selectOnly]);
   const toggleExpandDirRef = useRef(toggleExpandDir);
   toggleExpandDirRef.current = toggleExpandDir;
 
@@ -2003,6 +2331,7 @@ export function FilePortPanel({
               nextCursor: listed.nextCursor,
               branchGen: ++branchGenCounterRef.current,
               querySig: reqQuerySig,
+              watch: { revision: listed.revision, watchVersion: listed.watchVersion ?? null },
             };
             curCap = listed.directory.dir;
             curPath = listed.directory.displayPath;
@@ -2089,9 +2418,7 @@ export function FilePortPanel({
             return changed ? next : prev;
           });
         }
-        setSelectedEntry(selectedTarget);
-        setSelectedParentPath(curPath);
-        setSelectedParentCap(curCap);
+        selectOnly(selectedTarget.displayPath);
         requestScrollToPath(selectedTarget.displayPath);
         return "revealed";
       };
@@ -2190,9 +2517,7 @@ export function FilePortPanel({
               return prev.some((it) => it.displayPath === matchedHit.displayPath) ? prev : [...prev, matchedHit];
             });
           }
-          setSelectedEntry(retainedHit);
-          setSelectedParentPath(loaded.directory.displayPath);
-          setSelectedParentCap(loaded.directory.dir);
+          selectOnly(retainedHit.displayPath);
           requestScrollToPath(retainedHit.displayPath);
         }
       }
@@ -2203,6 +2528,7 @@ export function FilePortPanel({
       capabilities?.pathFlavor,
       loadDirectory,
       requestScrollToPath,
+      selectOnly,
       sessionId,
       showHidden,
       sortDirection,
@@ -2219,22 +2545,25 @@ export function FilePortPanel({
     if (!autoReveal || !sessionId || !hasCurrentDir) return;
     const flavor = capabilities?.pathFlavor ?? "posix";
     const rootPath = workspaceRoot?.displayPath ?? workspaceDir ?? null;
+    const onFile = (path: string) => {
+      const abs = resolveWorkspaceTabFilePath(path, rootPath, flavor, capabilities?.homePath);
+      if (abs) void revealFilePathInTreeRef.current(abs);
+    };
+    const unsubscribe = subscribeWorkspaceFile?.(onFile);
+    if (unsubscribe) return unsubscribe;
     return subscribeActiveWorkspaceFile({
       hostId: host.id,
       workspaceId,
-      onActiveFile: ({ path }) => {
-        const abs = resolveWorkspaceTabFilePath(path, rootPath, flavor);
-        if (abs) {
-          void revealFilePathInTreeRef.current(abs);
-        }
-      },
+      onActiveFile: ({ path }) => onFile(path),
     });
   }, [
     autoReveal,
+    capabilities?.homePath,
     capabilities?.pathFlavor,
     hasCurrentDir,
     host.id,
     sessionId,
+    subscribeWorkspaceFile,
     workspaceDir,
     workspaceId,
     workspaceRoot?.displayPath,
@@ -2706,58 +3035,45 @@ export function FilePortPanel({
   );
 
   const handleMoveToTrash = useCallback(
-    async (entry: FileEntry, parentPath: string) => {
-      if (!sessionId) return;
-      const expectedSession = sessionId;
-      const expectedNavGen = navGenRef.current;
+    async (rows: SelectableEntry[]) => {
+      if (!sessionId || rows.length === 0) return;
+      const guard = { expectedSession: sessionId, expectedNavGen: navGenRef.current };
+      const parents = new Set<string>();
+      let hasIssue = false;
       try {
-        const opId = randomUuidClient();
-        const res = await callTrashPut({
-          session: sessionId,
-          entries: [{ entry: entry.id, expectedRev: entry.revision }],
-          op: opId,
-        });
-        if (res.pending) {
-          const settled = await pollPendingOperationReceipt(callOpStatus, sessionId, opId);
-          if (settled.status === "committed") {
-            if (settled.warnings && settled.warnings.length > 0) {
-              toast.show(
-                formatConflictForDisplay(
-                  settled.warnings[0],
-                  (key, params) => t(key as Parameters<typeof t>[0], params as never),
-                  t("conflict.partial_cleanup"),
-                ),
-                { variant: "warning" },
-              );
-            } else {
-              toast.show(t("menu.moveToTrash"), { variant: "success" });
-            }
-          } else {
-            toast.error(
-              formatConflictForDisplay(
-                settled.conflict,
-                (key, params) => t(key as Parameters<typeof t>[0], params as never),
-                settled.message ?? t("common.jobFailed", { reason: settled.status }),
-              ),
-            );
-          }
-          await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
-          return;
-        }
-        if (res.conflicts.length > 0) {
-          toast.error(
-            formatConflictForDisplay(
-              res.conflicts[0],
+        for (let i = 0; i < rows.length; i += 200) {
+          const batch = rows.slice(i, i + 200);
+          for (const row of batch) parents.add(row.parentPath);
+          const op = randomUuidClient();
+          const res = await callTrashPut({
+            session: sessionId,
+            entries: batch.map(({ entry }) => ({ entry: entry.id, expectedRev: entry.revision })),
+            op,
+          });
+          const settled = res.pending ? await pollPendingOperationReceipt(callOpStatus, sessionId, op) : null;
+          const conflict = settled?.conflict ?? res.conflicts[0];
+          const warning = settled?.warnings?.[0];
+          if (conflict || (settled && settled.status !== "committed")) {
+            hasIssue = true;
+            toast.error(formatConflictForDisplay(
+              conflict,
               (key, params) => t(key as Parameters<typeof t>[0], params as never),
-              t("conflict.boundary_denied"),
-            ),
-          );
-        } else {
-          toast.show(t("menu.moveToTrash"), { variant: "success" });
+              settled?.message ?? t("conflict.boundary_denied"),
+            ));
+          } else if (warning) {
+            hasIssue = true;
+            toast.show(formatConflictForDisplay(
+              warning,
+              (key, params) => t(key as Parameters<typeof t>[0], params as never),
+              t("conflict.partial_cleanup"),
+            ), { variant: "warning" });
+          }
         }
-        await refreshBranchOrRoot(parentPath, { expectedSession, expectedNavGen });
+        if (!hasIssue) toast.show(t("menu.moveToTrash"), { variant: "success" });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        for (const parent of parents) await refreshBranchOrRoot(parent, guard);
       }
     },
     [callOpStatus, callTrashPut, refreshBranchOrRoot, sessionId, t, toast],
@@ -2765,33 +3081,37 @@ export function FilePortPanel({
 
   const handleConfirmPermanentDelete = useCallback(async () => {
     if (!sessionId || !permanentDeleteTarget) return;
-    const expectedSession = sessionId;
-    const expectedNavGen = navGenRef.current;
+    const guard = { expectedSession: sessionId, expectedNavGen: navGenRef.current };
+    const parents = new Set<string>();
+    let deletedCount = 0;
+    let hasConflict = false;
     setDeletingPermanent(true);
     try {
-      const res = await callEntryDeletePermanent({
-        session: sessionId,
-        entries: [{ entry: permanentDeleteTarget.entry.id, expectedRev: permanentDeleteTarget.entry.revision }],
-        op: randomUuidClient(),
-      });
-      if (res.conflicts.length > 0) {
-        toast.error(
-          formatConflictForDisplay(
+      for (let i = 0; i < permanentDeleteTarget.length; i += 200) {
+        const batch = permanentDeleteTarget.slice(i, i + 200);
+        for (const row of batch) parents.add(row.parentPath);
+        const res = await callEntryDeletePermanent({
+          session: sessionId,
+          entries: batch.map(({ entry }) => ({ entry: entry.id, expectedRev: entry.revision })),
+          op: randomUuidClient(),
+        });
+        deletedCount += res.deletedCount;
+        if (res.conflicts.length > 0) {
+          hasConflict = true;
+          toast.error(formatConflictForDisplay(
             res.conflicts[0],
             (key, params) => t(key as Parameters<typeof t>[0], params as never),
             t("conflict.boundary_denied"),
-          ),
-        );
-      } else {
-        toast.show(t("trash.purged", { count: res.deletedCount }), { variant: "success" });
+          ));
+        }
       }
-      const parent = permanentDeleteTarget.parentPath;
-      setPermanentDeleteTarget(null);
-      await refreshBranchOrRoot(parent, { expectedSession, expectedNavGen });
+      if (!hasConflict) toast.show(t("trash.purged", { count: deletedCount }), { variant: "success" });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
+      setPermanentDeleteTarget(null);
       setDeletingPermanent(false);
+      for (const parent of parents) await refreshBranchOrRoot(parent, guard);
     }
   }, [callEntryDeletePermanent, permanentDeleteTarget, refreshBranchOrRoot, sessionId, t, toast]);
 
@@ -2840,18 +3160,14 @@ export function FilePortPanel({
 
       // Path A: Same host (same workspace OR cross-workspace instant native OS copy/move via sourceSession!)
       if (payload.sourceHostId === host.id) {
-        const normDest = normalizePathForCompare(destPath);
-        const normSrcParent = normalizePathForCompare(payload.sourceParentPath);
-        for (const entry of payload.entries) {
-          const normEntry = normalizePathForCompare(entry.displayPath);
-          if (normDest === normEntry || normDest.startsWith(`${normEntry}/`)) {
-            toast.error(t("common.cannotDropIntoSelf"));
-            return;
-          }
-        }
-        if (mode === "cut" && normSrcParent === normDest) {
+        if (payload.entries.some((entry) => matchRemotePrefix(entry.displayPath, destPath, pathFlavor).matched)) {
+          toast.error(t("common.cannotDropIntoSelf"));
           return;
         }
+        const sourceEntries = mode === "cut"
+          ? payload.entries.filter((entry) => !areRemotePrefixesEqual(dirnameForFlavor(entry.displayPath, pathFlavor), destPath, pathFlavor))
+          : payload.entries;
+        if (sourceEntries.length === 0) return;
 
         const pollSameHostJob = async (jobId: string) => {
           let transientErrors = 0;
@@ -2907,13 +3223,10 @@ export function FilePortPanel({
           });
         };
 
-        const pasteSession = sessionId;
-        const pasteNavGen = navGenRef.current;
-        try {
-          toast.show(t("common.jobRunning"), { variant: "info" });
+        const runBatch = async (batch: FileEntry[]) => {
           const isCrossWorkspace = payload.sourceSession !== sessionId;
           const initialOpId = randomUuidClient();
-          const expectedRevs = payload.entries.map((e) => e.revision);
+          const expectedRevs = batch.map((entry) => entry.revision);
           let finalStatus: Awaited<ReturnType<typeof pollSameHostJob>> = null;
           let needsReopenRetry = false;
           let startedJobId: string | null = null;
@@ -2921,7 +3234,7 @@ export function FilePortPanel({
           try {
             const started = await startSameHostJob(
               payload.sourceSession,
-              payload.entries.map((e) => e.id),
+              batch.map((entry) => entry.id),
               initialOpId,
               expectedRevs,
             );
@@ -2948,19 +3261,21 @@ export function FilePortPanel({
           // If the origin workspace session expired after switching tabs, reopen it and verify EVERY entry's path, kind, and revision!
           if (needsReopenRetry) {
             const reopened = await callSessionOpen({ workspaceId: payload.sourceWorkspaceId, protocol: 1 });
-            const resolvedParent = await callDirResolvePath({
-              session: reopened.session,
-              path: payload.sourceParentPath,
-            });
-            if (resolvedParent.status !== "ok" || !resolvedParent.directory) {
-              throw new Error(t("conflict.boundary_denied"));
-            }
             const freshCaps: string[] = [];
-            for (const orig of payload.entries) {
+            const parentCaps = new Map<string, string>();
+            for (const orig of batch) {
+              const path = dirnameForFlavor(orig.displayPath, pathFlavor);
+              let parentCap = parentCaps.get(path);
+              if (!parentCap) {
+                const parent = await callDirResolvePath({ session: reopened.session, path });
+                if (parent.status !== "ok" || !parent.directory) throw new Error(t("conflict.boundary_denied"));
+                parentCap = parent.directory.dir;
+                parentCaps.set(path, parentCap);
+              }
               // O(1) exact-name lookup avoids enumerating huge parent directories & capability FIFO eviction!
               const exactRes = await callDirList({
                 session: reopened.session,
-                dir: resolvedParent.directory.dir,
+                dir: parentCap,
                 exactName: orig.name,
                 limit: 200,
                 hidden: true,
@@ -2975,18 +3290,41 @@ export function FilePortPanel({
               );
               if (hit) freshCaps.push(hit.id);
             }
-            if (freshCaps.length !== payload.entries.length) {
+            if (freshCaps.length !== batch.length) {
               throw new Error(t("conflict.revision_mismatch"));
             }
             const retryOpId = startedJobId ? randomUuidClient() : initialOpId;
             const retried = await startSameHostJob(reopened.session, freshCaps, retryOpId, expectedRevs);
             finalStatus = await pollSameHostJob(retried.jobId);
           }
+          return finalStatus;
+        };
 
-          if (finalStatus) {
+        const pasteGuard = { expectedSession: sessionId, expectedNavGen: navGenRef.current };
+        const parents = new Set([destPath]);
+        try {
+          toast.show(t("common.jobRunning"), { variant: "info" });
+          let processed = 0;
+          let completed = true;
+          for (let i = 0; i < sourceEntries.length; i += 200) {
+            const batch = sourceEntries.slice(i, i + 200);
+            if (mode === "cut") {
+              for (const entry of batch) parents.add(dirnameForFlavor(entry.displayPath, pathFlavor));
+            }
+            const finalStatus = await runBatch(batch);
+            if (!finalStatus) {
+              completed = false;
+              break;
+            }
+            processed += finalStatus.processedCount;
             if (finalStatus.status === "failed") {
               toast.error(t("common.jobFailed", { reason: finalStatus.error ?? "failed" }));
-            } else if (finalStatus.conflicts && finalStatus.conflicts.length > 0) {
+              completed = false;
+              break;
+            }
+            if (finalStatus.status !== "completed" || finalStatus.processedCount !== batch.length) completed = false;
+            if (finalStatus.conflicts?.length) {
+              completed = false;
               toast.show(
                 formatConflictForDisplay(
                   finalStatus.conflicts[0],
@@ -2995,47 +3333,18 @@ export function FilePortPanel({
                 ),
                 { variant: "warning" },
               );
-            } else if (finalStatus.processedCount > 0) {
-              toast.show(
-                t(mode === "cut" ? "common.movedSuccess" : "common.copiedSuccess", {
-                  count: finalStatus.processedCount,
-                }),
-                { variant: "success" },
-              );
             }
           }
-
-          const sameHostFullySucceeded = Boolean(
-            finalStatus &&
-              finalStatus.status === "completed" &&
-              (!finalStatus.conflicts || finalStatus.conflicts.length === 0) &&
-              finalStatus.processedCount > 0,
-          );
-          if (mode === "cut" && sameHostFullySucceeded) {
-            clearInitiatingCutClipboard();
+          if (completed && processed > 0) {
+            if (mode === "cut") clearInitiatingCutClipboard();
+            toast.show(t(mode === "cut" ? "common.movedSuccess" : "common.copiedSuccess", { count: processed }), { variant: "success" });
           }
-          await refreshBranchOrRoot(destPath, { expectedSession: pasteSession, expectedNavGen: pasteNavGen });
-          if (
-            mode === "cut" &&
-            normSrcParent !== normDest &&
-            activeSessionRef.current === pasteSession &&
-            navGenRef.current === pasteNavGen &&
-            currentDirPathRef.current === currentDir.displayPath
-          ) {
-            if (
-              expandedDirsRef.current[payload.sourceParentPath] ||
-              normSrcParent === normalizePathForCompare(currentDir.displayPath)
-            ) {
-              await refreshBranchOrRoot(payload.sourceParentPath, {
-                expectedSession: pasteSession,
-                expectedNavGen: pasteNavGen,
-              });
-            }
-          }
-          skipNextSelfMutatedRef.current = true;
-          notifyWorkspaceFsMutated(host.id);
         } catch (error) {
           toast.error(error instanceof Error ? error.message : String(error));
+        } finally {
+          for (const parent of parents) await refreshBranchOrRoot(parent, pasteGuard);
+          skipNextSelfMutatedRef.current = true;
+          notifyWorkspaceFsMutated(host.id);
         }
         return;
       }
@@ -3050,35 +3359,53 @@ export function FilePortPanel({
         toast.show(t("common.jobRunning"), { variant: "info" });
         const originSession = sessionId;
         const originDirPath = currentDir.displayPath;
-        const res = await executeCrossHostEntryTransfer({
-          sourceRpc: sourceBridge.workspaceRpc,
-          payload,
-          mode,
-          destQueue: queue,
-          destRpc: transferRpc,
-          destSession: originSession,
-          destDirCap: destCap,
-          destDisplayPath: destPath,
-          onDestMutated: () => {
-            scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
-          },
-        });
-        if (res.transferredCount > 0) {
-          scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
+        const sourceFlavor = readHostCapabilitiesMeta(payload.sourceHostId)?.pathFlavor ??
+          (/^[A-Za-z]:[\\/]|^\\\\/.test(payload.sourceParentPath) ? "win32" : "posix");
+        const byParent = new Map<string, FileEntry[]>();
+        for (const entry of payload.entries) {
+          const parent = dirnameForFlavor(entry.displayPath, sourceFlavor);
+          const group = byParent.get(parent) ?? [];
+          group.push(entry);
+          byParent.set(parent, group);
         }
-        if (res.skippedCount > 0) {
+        let transferredCount = 0;
+        let skippedCount = 0;
+        let sourceCleaned = true;
+        for (const [sourceParentPath, group] of byParent) {
+          for (let i = 0; i < group.length; i += 200) {
+            const entries = group.slice(i, i + 200);
+            const res = await executeCrossHostEntryTransfer({
+              sourceRpc: sourceBridge.workspaceRpc,
+              payload: { ...payload, sourceParentPath, entries },
+              mode,
+              destQueue: queue,
+              destRpc: transferRpc,
+              destSession: originSession,
+              destDirCap: destCap,
+              destDisplayPath: destPath,
+              onDestMutated: () => {
+                scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
+              },
+            });
+            transferredCount += res.transferredCount;
+            skippedCount += res.skippedCount;
+            sourceCleaned &&= res.sourceCleaned;
+            if (res.transferredCount > 0) scheduleDebouncedBranchRefresh(originSession, originDirPath, destPath);
+            if (mode === "cut" && res.sourceCleaned) notifyWorkspaceFsMutated(payload.sourceHostId);
+          }
+        }
+        if (skippedCount > 0) {
           toast.show(t("conflict.skipped_entry"), { variant: "warning" });
-        } else if (res.transferredCount > 0) {
+        } else if (transferredCount > 0) {
           toast.show(
-            t(mode === "cut" && res.sourceCleaned ? "common.movedSuccess" : "common.copiedSuccess", {
-              count: res.transferredCount,
+            t(mode === "cut" && sourceCleaned ? "common.movedSuccess" : "common.copiedSuccess", {
+              count: transferredCount,
             }),
             { variant: "success" },
           );
         }
-        if (mode === "cut" && res.sourceCleaned) {
+        if (mode === "cut" && sourceCleaned) {
           clearInitiatingCutClipboard();
-          notifyWorkspaceFsMutated(payload.sourceHostId);
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -3093,6 +3420,7 @@ export function FilePortPanel({
       callSessionOpen,
       currentDir,
       host.id,
+      pathFlavor,
       queue,
       refreshBranchOrRoot,
       scheduleDebouncedBranchRefresh,
@@ -3651,7 +3979,7 @@ export function FilePortPanel({
   }, [callJobCancel]);
 
   const handleStartSearch = useCallback(async () => {
-    if (!sessionId || !currentDir || !searchQuery.trim()) return;
+    if (!sessionId || !currentDir || !searchQuery.trim() || searchInvalid) return;
     cancelActiveSearch();
     const myGen = ++searchGenRef.current;
     searchPaginatedRef.current = false;
@@ -3663,6 +3991,7 @@ export function FilePortPanel({
         session: sessionId,
         dir: currentDir.dir,
         query: searchQuery.trim(),
+        ...searchOptions,
         hidden: showHidden,
         op: randomUuidClient(),
       });
@@ -3704,7 +4033,7 @@ export function FilePortPanel({
         setSearchMeta((m) => ({ ...m, running: false }));
       }
     }
-  }, [callJobCancel, callJobStatus, callSearchStart, cancelActiveSearch, currentDir, searchQuery, sessionId, showHidden, toast]);
+  }, [callJobCancel, callJobStatus, callSearchStart, cancelActiveSearch, currentDir, searchInvalid, searchOptions, searchQuery, sessionId, showHidden, toast]);
 
   const handleLoadMoreSearchHits = useCallback(async () => {
     if (!sessionId || !searchJobId || !searchNextCursor || searchLoadingMoreRef.current) return;
@@ -3736,73 +4065,6 @@ export function FilePortPanel({
       }
     }
   }, [callJobStatus, searchJobId, searchNextCursor, sessionId, toast]);
-
-  // Flatten root + expanded child branches into VS Code-style visible tree rows
-  const visibleNodes = useMemo<VisibleTreeNode[]>(() => {
-    if (!currentDir) return [];
-    const out: VisibleTreeNode[] = [];
-
-    const appendCreateRowIfHere = (dirPath: string, depth: number) => {
-      if (inlineCreate && inlineCreate.parentPath === dirPath) {
-        out.push({
-          kind: "inline-create",
-          key: `create:${dirPath}:${inlineCreate.kind}`,
-          createKind: inlineCreate.kind,
-          depth,
-          parentPath: dirPath,
-          parentCap: inlineCreate.parentCap,
-        });
-      }
-    };
-
-    const walk = (list: FileEntry[], parentPath: string, parentCap: string, depth: number) => {
-      appendCreateRowIfHere(parentPath, depth);
-      for (const entry of list) {
-        const folderLike = isFolderLikeEntry(entry);
-        const branch = folderLike ? expandedDirs[entry.displayPath] : undefined;
-        out.push({
-          kind: "entry",
-          key: entry.displayPath,
-          entry,
-          depth,
-          parentPath,
-          parentCap,
-          isFolderLike: folderLike,
-          isExpanded: Boolean(branch),
-        });
-        if (branch) {
-          if (branch.loading) {
-            out.push({
-              kind: "loading",
-              key: `loading:${entry.displayPath}`,
-              depth: depth + 1,
-            });
-          } else {
-            walk(branch.items, branch.displayPath, branch.dirCap, depth + 1);
-            if (branch.nextCursor) {
-              out.push({
-                kind: "load-more-branch",
-                key: `more:${entry.displayPath}`,
-                dirPath: branch.displayPath,
-                dirCap: branch.dirCap,
-                cursor: branch.nextCursor,
-                depth: depth + 1,
-                loading: Boolean(branch.loadingMore),
-              });
-            }
-          }
-        }
-      }
-    };
-
-    walk(entries, currentDir.displayPath, currentDir.dir, 0);
-    return out;
-  }, [currentDir, entries, expandedDirs, inlineCreate]);
-
-  const flatSelectableNodes = useMemo(
-    () => visibleNodes.filter((n): n is Extract<VisibleTreeNode, { kind: "entry" }> => n.kind === "entry"),
-    [visibleNodes],
-  );
 
   const activeDesktopOs =
     remoteDesktopBridge?.cachedInfo?.capabilities.os ??
@@ -3836,19 +4098,20 @@ export function FilePortPanel({
   // Scoped VS Code keyboard shortcuts inside the Explorer tree
   useEffect(() => {
     return attachTreeKeyboardHandler(containerRef.current, {
-      onMove: (delta) => {
-        if (flatSelectableNodes.length === 0) return;
-        const idx = selectedEntry
-          ? flatSelectableNodes.findIndex((n) => n.entry.id === selectedEntry.id)
-          : -1;
-        const nextIdx = Math.max(0, Math.min(flatSelectableNodes.length - 1, idx + delta));
-        const node = flatSelectableNodes[nextIdx];
-        if (node) {
-          setSelectedEntry(node.entry);
-          setSelectedParentPath(node.parentPath);
-          setSelectedParentCap(node.parentCap);
-          requestScrollToPath(node.entry.displayPath);
-        }
+      onMove: (delta, extend) => {
+        if (selectableRows.length === 0) return;
+        const idx = selectableRows.findIndex(({ entry }) => entry.displayPath === (focusedPath ?? selectedEntry?.displayPath));
+        const nextIdx = Math.max(0, Math.min(selectableRows.length - 1, idx + delta));
+        const path = selectableRows[nextIdx].entry.displayPath;
+        selectRow(path, { range: extend, toggle: false });
+        requestScrollToPath(path);
+      },
+      onSelectAll: () => {
+        if (selectableRows.length === 0) return;
+        const path = selectedEntry?.displayPath ?? selectableRows[0].entry.displayPath;
+        selectionAnchorRef.current = path;
+        setFocusedPath(path);
+        setSelectedPaths(new Set(selectableRows.map(({ entry }) => entry.displayPath)));
       },
       onEnter: () => {
         if (!selectedEntry || !sessionId) return;
@@ -3884,16 +4147,13 @@ export function FilePortPanel({
         }
       },
       onDelete: () => {
-        if (selectedEntry && currentDir) {
-          void handleMoveToTrash(selectedEntry, selectedParentPath ?? currentDir.displayPath);
+        if (currentDir?.mode === "write" && batchSelection.every(({ entry }) => entry.writable)) {
+          void handleMoveToTrash(batchSelection);
         }
       },
       onPermanentDelete: () => {
-        if (selectedEntry && currentDir) {
-          setPermanentDeleteTarget({
-            entry: selectedEntry,
-            parentPath: selectedParentPath ?? currentDir.displayPath,
-          });
+        if (currentDir?.mode === "write" && batchSelection.length > 0 && batchSelection.every(({ entry }) => entry.writable)) {
+          setPermanentDeleteTarget(batchSelection);
         }
       },
       onOpenMenu: () => {
@@ -3907,13 +4167,13 @@ export function FilePortPanel({
       },
       onFocusFilter: () => setFilterOpen(true),
       onCopy: () => {
-        if (!selectedEntry || !currentDir) return;
-        writeClipboard("copy", [selectedEntry], selectedParentPath ?? currentDir.displayPath);
+        if (batchSelection.length === 0) return;
+        writeClipboard("copy", batchSelection.map(({ entry }) => entry), batchSelection[0].parentPath);
         toast.show(t("common.copied"), { variant: "info" });
       },
       onCut: () => {
-        if (!selectedEntry || !currentDir) return;
-        writeClipboard("cut", [selectedEntry], selectedParentPath ?? currentDir.displayPath);
+        if (batchSelection.length === 0 || batchSelection.some(({ entry }) => !entry.writable)) return;
+        writeClipboard("cut", batchSelection.map(({ entry }) => entry), batchSelection[0].parentPath);
       },
       hasInternalClipboard: () => Boolean(clipboard && clipboard.entries.length > 0),
       onPaste: () => {
@@ -3921,14 +4181,17 @@ export function FilePortPanel({
         void handleSmartPaste(dest?.id ?? currentDir?.dir, dest?.displayPath ?? currentDir?.displayPath);
       },
       onCopyPath: () => {
-        const pathToCopy = selectedEntry?.displayPath ?? currentDir?.displayPath;
+        const pathToCopy = batchSelection.length > 0
+          ? batchSelection.map(({ entry }) => entry.displayPath).join("\n") : currentDir?.displayPath;
         if (pathToCopy) {
           void copyText(pathToCopy);
           toast.show(t("common.copied"), { variant: "info" });
         }
       },
       onCopyRelativePath: () => {
-        const rel = selectedEntry?.workspaceRelativePath ?? currentDir?.workspaceRelativePath;
+        const rel = batchSelection.length > 0
+          ? batchSelection.map(({ entry }) => entry.workspaceRelativePath).filter((path) => path !== null).join("\n")
+          : currentDir?.workspaceRelativePath;
         if (rel) {
           void copyText(rel);
           toast.show(t("common.copied"), { variant: "info" });
@@ -3946,9 +4209,10 @@ export function FilePortPanel({
       },
     });
   }, [
+    batchSelection,
     clipboard,
     currentDir,
-    flatSelectableNodes,
+    focusedPath,
     handleGoUp,
     handleMoveToTrash,
     handleSmartPaste,
@@ -3956,6 +4220,8 @@ export function FilePortPanel({
     openFileDirectly,
     panelWidth,
     requestScrollToPath,
+    selectRow,
+    selectableRows,
     selectedEntry,
     selectedParentCap,
     selectedParentPath,
@@ -3977,6 +4243,10 @@ export function FilePortPanel({
     const dirPathForTarget = target ? (isDir ? target.displayPath : parentPath) : currentDir.displayPath;
     const dirCapForTarget = target ? (isDir ? target.id : parentCap) : currentDir.dir;
     const canWriteTarget = currentDir.mode === "write" && (!target || target.writable);
+    const menuSelection = target
+      ? (selectedPaths.has(target.displayPath) ? batchSelection : [{ entry: target, parentPath, parentCap }])
+      : [];
+    const canWriteSelection = currentDir.mode === "write" && menuSelection.every(({ entry }) => entry.writable);
     const items: ActionMenuItem[] = [];
 
     // Group 1: Open / Reveal / Terminal (identical ordering to VS Code screenshot!)
@@ -4149,8 +4419,8 @@ export function FilePortPanel({
         group: "clipboard",
         label: t("menu.cut"),
         shortcut: isMac ? "⌘X" : "Ctrl+X",
-        disabled: !canWriteTarget,
-        onPress: () => writeClipboard("cut", [target], parentPath),
+        disabled: !canWriteSelection,
+        onPress: () => writeClipboard("cut", menuSelection.map(({ entry }) => entry), parentPath),
       });
       items.push({
         id: "copy",
@@ -4158,7 +4428,7 @@ export function FilePortPanel({
         label: t("menu.copy"),
         shortcut: isMac ? "⌘C" : "Ctrl+C",
         onPress: () => {
-          writeClipboard("copy", [target], parentPath);
+          writeClipboard("copy", menuSelection.map(({ entry }) => entry), parentPath);
           toast.show(t("common.copied"), { variant: "info" });
         },
       });
@@ -4241,8 +4511,10 @@ export function FilePortPanel({
     }
 
     // Group 5: Copy Path / Copy Relative Path (identical to VS Code screenshot!)
-    const absPath = target?.displayPath ?? currentDir.displayPath;
-    const relPath = target?.workspaceRelativePath ?? currentDir.workspaceRelativePath;
+    const absPath = target ? menuSelection.map(({ entry }) => entry.displayPath).join("\n") : currentDir.displayPath;
+    const relPath = target
+      ? menuSelection.map(({ entry }) => entry.workspaceRelativePath).filter((path) => path !== null).join("\n")
+      : currentDir.workspaceRelativePath;
     items.push({
       id: "copy-path",
       group: "paths",
@@ -4281,8 +4553,8 @@ export function FilePortPanel({
         group: "edit",
         label: t("menu.moveToTrash"),
         shortcut: isMac ? "⌘⌫" : "Del",
-        disabled: !canWriteTarget,
-        onPress: () => void handleMoveToTrash(target, parentPath),
+        disabled: !canWriteSelection,
+        onPress: () => void handleMoveToTrash(menuSelection),
       });
       items.push({
         id: "permanent-delete",
@@ -4290,13 +4562,14 @@ export function FilePortPanel({
         label: t("menu.deletePermanently"),
         shortcut: isMac ? "⇧⌘⌫" : "Shift+Del",
         tone: "danger",
-        disabled: !canWriteTarget,
-        onPress: () => setPermanentDeleteTarget({ entry: target, parentPath }),
+        disabled: !canWriteSelection,
+        onPress: () => setPermanentDeleteTarget(menuSelection),
       });
     }
 
     return items;
   }, [
+    batchSelection,
     capabilities?.pathFlavor,
     compareSource,
     currentDir,
@@ -4316,6 +4589,7 @@ export function FilePortPanel({
     remoteDesktopBridge,
     remoteHostMappings,
     revealLabel,
+    selectedPaths,
     sessionId,
     showOpenContainingFolderAction,
     supportsExternalTerminalAction,
@@ -4948,37 +5222,45 @@ export function FilePortPanel({
 
       {/* Filter bar */}
       {filterOpen ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderBottomWidth: 1,
-            borderBottomColor: c.border,
-            backgroundColor: c.surface1,
-            gap: 6,
-          }}
-        >
-          <Icon name="Filter" size={13} color={c.foregroundMuted} />
-          <TextInput
-            value={filterText}
-            onChangeText={setFilterText}
-            placeholder={t("toolbar.filterPlaceholder")}
-            placeholderTextColor={c.foregroundMuted}
-            autoFocus
-            style={{ flex: 1, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
-          />
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("common.clearSearch")}
-            onPress={() => {
-              setFilterText("");
-              setFilterOpen(false);
+        <View style={{ backgroundColor: c.surface1 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderBottomWidth: 1,
+              borderBottomColor: c.border,
+              gap: 6,
             }}
           >
-            <Icon name="X" size={14} color={c.foregroundMuted} />
-          </Pressable>
+            <Icon name="Filter" size={13} color={c.foregroundMuted} />
+            <TextInput
+              value={filterText}
+              onChangeText={setFilterText}
+              maxLength={256}
+              placeholder={t("toolbar.filterPlaceholder")}
+              placeholderTextColor={c.foregroundMuted}
+              autoFocus
+              style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
+            />
+            <NameMatchToggles theme={theme} options={filterOptions} setOptions={setFilterOptions} />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("common.clearSearch")}
+              onPress={() => {
+                setFilterText("");
+                setFilterOpen(false);
+              }}
+            >
+              <Icon name="X" size={14} color={c.foregroundMuted} />
+            </Pressable>
+          </View>
+          {filterInvalid ? (
+            <Text accessibilityRole="alert" style={[tx.muted, { color: c.statusDanger, paddingHorizontal: 8, paddingBottom: 5 }]}>
+              {t("toolbar.invalidRegex")}
+            </Text>
+          ) : null}
         </View>
       ) : null}
 
@@ -4998,11 +5280,13 @@ export function FilePortPanel({
             <TextInput
               value={searchQuery}
               onChangeText={setSearchQuery}
+              maxLength={256}
               placeholder={t("toolbar.searchPlaceholder")}
               placeholderTextColor={c.foregroundMuted}
               onSubmitEditing={() => void handleStartSearch()}
               style={{
                 flex: 1,
+                minWidth: 0,
                 borderWidth: 1,
                 borderColor: c.border,
                 borderRadius: 4,
@@ -5013,6 +5297,7 @@ export function FilePortPanel({
                 fontSize: 12,
               }}
             />
+            <NameMatchToggles theme={theme} options={searchOptions} setOptions={setSearchOptions} />
             {searchMeta.running ? (
               <Button theme={theme} label={t("common.stopSearch")} compact variant="danger" onPress={cancelActiveSearch} />
             ) : (
@@ -5023,11 +5308,16 @@ export function FilePortPanel({
                 iconOnly
                 compact
                 variant="primary"
-                disabled={!searchQuery.trim()}
+                disabled={!searchQuery.trim() || searchInvalid}
                 onPress={() => void handleStartSearch()}
               />
             )}
           </View>
+          {searchInvalid ? (
+            <Text accessibilityRole="alert" style={[tx.muted, { color: c.statusDanger }]}>
+              {t("toolbar.invalidRegex")}
+            </Text>
+          ) : null}
           {searchMeta.running || searchHits.length > 0 || searchMeta.scanned > 0 ? (
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <Text style={tx.muted}>
@@ -5059,7 +5349,7 @@ export function FilePortPanel({
             </View>
           ) : null}
 
-          {searchOpen && (searchHits.length > 0 || searchMeta.running) ? (
+          {showingSearchResults ? (
             <ScrollView key="search-results-scroll" style={{ flex: 1 }}>
               {searchHits.map((hit) => (
                 <TreeRow
@@ -5068,18 +5358,15 @@ export function FilePortPanel({
                   depth={0}
                   isFolderLike={isFolderLikeEntry(hit.entry)}
                   isExpanded={false}
-                  selected={selectedEntry?.id === hit.entry.id}
+                  selected={selectedPaths.has(hit.entry.displayPath)}
+                  scrollIntoViewSeq={scrollTarget?.path === hit.entry.displayPath ? scrollTarget.seq : undefined}
                   dropHovered={hoveredDropDir?.id === hit.entry.id}
                   compact={layout.compact}
                   showColumns={showColumns}
                   theme={theme}
                   menuButtonLabel={t("menu.title")}
                   linkKindLabel={hit.entry.linkTargetKind ? t(linkKindLabelKey(hit.entry.linkTargetKind)) : undefined}
-                  onSelect={() => {
-                    setSelectedEntry(hit.entry);
-                    setSelectedParentPath(hit.parentDisplayPath);
-                    setSelectedParentCap(hit.parentCap);
-                  }}
+                  onSelect={(modifiers) => selectRow(hit.entry.displayPath, modifiers)}
                   onActivate={() => {
                     if (isFolderLikeEntry(hit.entry) && sessionId) {
                       void loadDirectory(sessionId, hit.entry.id);
@@ -5088,6 +5375,7 @@ export function FilePortPanel({
                     }
                   }}
                   onOpenMenuAt={(coords) => {
+                    if (!selectedPaths.has(hit.entry.displayPath)) selectOnly(hit.entry.displayPath);
                     setToolbarMenuOpen(false);
                     const anchor = coords
                       ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
@@ -5106,14 +5394,7 @@ export function FilePortPanel({
                   }
                   getDragPayload={
                     sessionId
-                      ? () => ({
-                          sourceHostId: host.id,
-                          sourceHostLabel: host.label,
-                          sourceWorkspaceId: workspaceId,
-                          sourceSession: sessionId,
-                          sourceParentPath: hit.parentDisplayPath,
-                          entries: [hit.entry],
-                        })
+                      ? () => dragSelection({ entry: hit.entry, parentPath: hit.parentDisplayPath, parentCap: hit.parentCap })
                       : undefined
                   }
                   canAcceptInternalDrop={
@@ -5240,10 +5521,7 @@ export function FilePortPanel({
                       depth={node.depth}
                       isFolderLike={node.isFolderLike}
                       isExpanded={node.isExpanded}
-                      selected={
-                        selectedEntry?.id === node.entry.id ||
-                        selectedEntry?.displayPath === node.entry.displayPath
-                      }
+                      selected={selectedPaths.has(node.entry.displayPath)}
                       isCompareSource={isCompareStaged}
                       scrollIntoViewSeq={
                         scrollTarget && scrollTarget.path === node.entry.displayPath ? scrollTarget.seq : undefined
@@ -5254,11 +5532,7 @@ export function FilePortPanel({
                       theme={theme}
                       menuButtonLabel={t("menu.title")}
                       linkKindLabel={node.entry.linkTargetKind ? t(linkKindLabelKey(node.entry.linkTargetKind)) : undefined}
-                      onSelect={() => {
-                        setSelectedEntry(node.entry);
-                        setSelectedParentPath(node.parentPath);
-                        setSelectedParentCap(node.parentCap);
-                      }}
+                      onSelect={(modifiers) => selectRow(node.entry.displayPath, modifiers)}
                       onToggleExpand={node.isFolderLike ? () => void toggleExpandDir(node.entry) : undefined}
                       onActivate={() => {
                         if (node.isFolderLike && sessionId) {
@@ -5268,6 +5542,7 @@ export function FilePortPanel({
                         }
                       }}
                       onOpenMenuAt={(coords) => {
+                        if (!selectedPaths.has(node.entry.displayPath)) selectOnly(node.entry.displayPath);
                         setToolbarMenuOpen(false);
                         const anchor = coords
                           ? toContainerRelativeCoords(containerRef.current, coords.x, coords.y)
@@ -5286,14 +5561,7 @@ export function FilePortPanel({
                       }
                       getDragPayload={
                         sessionId
-                          ? () => ({
-                              sourceHostId: host.id,
-                              sourceHostLabel: host.label,
-                              sourceWorkspaceId: workspaceId,
-                              sourceSession: sessionId,
-                              sourceParentPath: node.parentPath,
-                              entries: [node.entry],
-                            })
+                          ? () => dragSelection(node)
                           : undefined
                       }
                       canAcceptInternalDrop={
@@ -5748,7 +6016,9 @@ export function FilePortPanel({
         theme={theme}
         open={Boolean(permanentDeleteTarget)}
         title={t("dialogs.confirmPermanentDeleteTitle")}
-        body={t("dialogs.confirmPermanentDeleteBody", { name: permanentDeleteTarget?.entry.name ?? "" })}
+        body={permanentDeleteTarget && permanentDeleteTarget.length > 1
+          ? t("dialogs.confirmPermanentDeleteBatchBody", { count: permanentDeleteTarget.length })
+          : t("dialogs.confirmPermanentDeleteBody", { name: permanentDeleteTarget?.[0]?.entry.name ?? "" })}
         confirmLabel={t("menu.deletePermanently")}
         cancelLabel={t("dialogs.cancel")}
         tone="danger"
