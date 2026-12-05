@@ -388,8 +388,13 @@ export class FilesystemService {
       const paths = new Set<string>();
       const dirs = await Promise.all(input.dirs.map(async ({ dir }): Promise<DirectoryWatchState> => {
         const generation = this.roots.getGrantGeneration();
+        let canonicalPath: string | undefined;
+        let watcher: DirectoryWatcher | undefined;
         try {
-          const { targetDir, dirStat } = await this.resolveListingDirectory(input.session, dir);
+          const resolvedHandle = this.roots.requireHandle(input.session, dir);
+          canonicalPath = resolvedHandle.handle.canonicalPath;
+          watcher = this.directoryWatchers.get(canonicalPath);
+          const { targetDir, dirStat } = await this.resolveListingDirectory(resolvedHandle);
           if (generation === this.roots.getGrantGeneration() && !this.disposed) {
             paths.add(targetDir);
             return {
@@ -400,6 +405,9 @@ export class FilesystemService {
           }
         } catch {
           // A deleted, replaced or revoked directory has no accessible revision.
+          if (canonicalPath && watcher && this.directoryWatchers.get(canonicalPath) === watcher) {
+            this.closeDirectoryWatcher(canonicalPath);
+          }
         }
         return { dir, revision: null, watchVersion: null };
       }));
@@ -416,7 +424,6 @@ export class FilesystemService {
           resolveWait();
         };
         const timer = setTimeout(wake, Math.min(remaining, 1000));
-        timer.unref?.();
         this.watchWaiters.add(wake);
       });
     }
@@ -663,8 +670,7 @@ export class FilesystemService {
     return { status: "ok", directory };
   }
 
-  private async resolveListingDirectory(sessionId: string, dir: string) {
-    const { session, handle } = this.roots.requireHandle(sessionId, dir);
+  private async resolveListingDirectory({ session, handle }: ReturnType<RootManager["requireHandle"]>) {
     let targetDir: string;
     if (handle.isSymlink) {
       // Verify BOTH the symlink's own parent confinement/root identity AND the resolved target's confinement/root identity!
@@ -707,7 +713,8 @@ export class FilesystemService {
     watchVersion?: string | null;
   }> {
     const generation = this.roots.getGrantGeneration();
-    const { session, authorizingRoot, targetDir, dirStat } = await this.resolveListingDirectory(input.session, input.dir);
+    const resolvedHandle = this.roots.requireHandle(input.session, input.dir);
+    const { session, authorizingRoot, targetDir, dirStat } = await this.resolveListingDirectory(resolvedHandle);
     const revision = formatRevision(dirStat);
     const watchVersion = !input.exactName && generation === this.roots.getGrantGeneration()
       ? this.getDirectoryWatcher(targetDir, dirStat)?.version ?? null

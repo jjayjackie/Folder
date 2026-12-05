@@ -10,14 +10,16 @@ This guide covers every workflow in **Folder**, from day-to-day file navigation 
 - **Extension Icons & Tree Guides** — 30+ file extensions (`TS`, `TSX`, `JS`, `JSON`, `Markdown`, `YAML`, `Shell`, `Python`, `Rust`, `Go`, images, archives, configs) and semantic folders (`client`, `server`, `shared`, `tests`, `docs`, `scripts`, `assets`) display distinct theme-calibrated vector icons alongside vertical indentation guide lines.
 - **Explicit Root Grants** — When stepping outside an already-authorized boundary, Folder prompts you to grant either **Read-Only (`RO`)** or **Read & Write (`RW`)** access for that ancestor directory. Grants persist per host and can be reviewed or revoked anytime from the **Authorized Roots** modal or Folder Settings.
 - **Hidden Files & Preferences** — Toggle hidden dotfiles from the toolbar `⋯` menu or enable **Show hidden files by default** in Folder Settings; preference changes apply automatically when reopening panels.
-- **Instant Filter & Recursive Search** — Press `/` to filter the active folder in real time, or click the search icon to search recursively by filename. Closing or clearing search restores the full directory tree cleanly.
+- **Instant Filter & Recursive Search (`Aa` / `W` / `.*`)** — Press `/` to filter the active folder in real time, or click the search icon to search recursively by filename. Both bars provide **Match Case (`Aa`)**, **Match Whole Word (`W`, including punctuation-edge queries like `.ts` or `foo-`)**, and **Use Regular Expression (`.*`)** toggles with inline validation (rejecting invalid syntax, lookbehinds, backreferences, nested quantifiers, and runaway repetitions). Closing or clearing search restores the full directory tree cleanly.
+- **Live External Auto-Refresh** — Folder maintains a bounded server-side `fs.watch` pool (`dir.watch-poll` with automatic `lstat` revision fallback for SMB/network mounts) for the active directory and expanded branches. Files created, deleted, or renamed from terminals or other tools appear silently without collapsing expanded folders or resetting valid selections, pausing automatically when the tab is hidden and re-checking immediately on focus.
+- **Multi-Select & Batch Actions** — Use `Ctrl+Click` / `Cmd+Click` to toggle items, `Shift+Click` for contiguous ranges, `Ctrl/Cmd+Shift+Click` to add a range, `Shift+↑/↓` to extend via keyboard, and `Ctrl/Cmd+A` to select all visible rows (modified clicks never accidentally expand/collapse folders). Right-clicking or dragging any already-selected row preserves the selection for batch **Copy**, **Cut**, **Drag-and-Drop**, **Copy Path / Relative Path**, **Move to Trash**, and **Delete Permanently** (descendants inside selected folders are pruned automatically, and all affected parent branches refresh).
 
 ---
 
 ## 2. Native Multi-Tab Opening, Follow Active File & Full-Tab Compare
 
 - **Double-click** any file in Folder (or right-click → **Open to the Side** / `Ctrl+Enter`) to open it directly in Paseo's native multi-tab file editor and viewer. Multiple files stay open concurrently as independent Paseo tabs.
-- **Follow Active File (`LocateFixed` Toggle)** — Enable the crosshair button in the Folder toolbar (or **Follow active editor file automatically** in Folder Settings) so switching between open Paseo editor tabs automatically reveals, expands, highlights, and scrolls to that file in Folder.
+- **Follow Active File (`LocateFixed` Toggle) & Agent Linkage** — Enabled by default (toggle in the toolbar or Folder Settings). On Paseo `>= 0.19`, Folder subscribes live to `workspaceLayout(workspaceId)` for `paseo/file` tabs (falling back to persisted layout state on `0.18.1`) and expands `~/` / `~\` against the host home directory — so opening a file from Paseo Agent's preview drawer (**Open File**) automatically expands, selects, and scrolls to it in Folder. *(Note: `@getpaseo/plugin` `0.18.1` / `0.19.1` does not yet provide a hook to intercept or replace Agent chat's native hover popover **Open Containing Folder** button itself.)*
 - **Full-Tab Side-by-Side File Compare** — Right-click → **Select for Compare** followed by **Compare with “…”** on a second file (even in another folder or workspace) opens a full-size **Folder Compare** workspace tab with Side-by-Side / Unified views, inline character diff highlighting, collapsible unchanged regions, prev/next change jumps, and swap sides.
 
 ---
@@ -105,6 +107,10 @@ When browsing a **remote SSH workspace**, right-click any file or folder to acce
 | Shortcut | Action |
 | --- | --- |
 | `Double-click` / `Enter` | Open file in native Paseo tab / enter folder |
+| `Ctrl+Click` / `Cmd+Click` | Toggle item in multi-selection |
+| `Shift+Click` / `Shift+↑/↓` | Select contiguous range of items |
+| `Ctrl+Shift+Click` / `Cmd+Shift+Click` | Add contiguous range to selection |
+| `Ctrl+A` / `Cmd+A` | Select all visible items in tree / search results |
 | `Ctrl+Enter` / `Cmd+Enter` | Open file to the side |
 | `Backspace` | Navigate to parent directory (`..`) |
 | `Alt+←` / `Alt+→` | Back / Forward in directory history |

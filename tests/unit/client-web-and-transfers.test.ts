@@ -11544,14 +11544,14 @@ test("Round 7 P1 fixes: private startup status channel immune to shell clear, ca
 
 test("multi-select DOM modifiers, keyboard extend/select-all, ~ path expansion, and paseo/file layout parsing", async () => {
   const { web } = await loadClientModules({ withLocalStorage: true });
-  assert.deepEqual(web.readSelectionModifiers({}, { ctrlKey: true, metaKey: false, shiftKey: true }), { toggle: true, range: true });
-  assert.deepEqual(web.readSelectionModifiers({ nativeEvent: { detail: 0 } }, { ctrlKey: true, metaKey: false, shiftKey: true }), { toggle: false, range: false });
+  assert.deepEqual({ ...web.readSelectionModifiers({}, { ctrlKey: true, metaKey: false, shiftKey: true }) }, { toggle: true, range: true });
+  assert.deepEqual({ ...web.readSelectionModifiers({ nativeEvent: { detail: 0 } }, { ctrlKey: true, metaKey: false, shiftKey: true }) }, { toggle: false, range: false });
 
   const rowListeners = new Map<string, (ev: unknown) => void>();
   const rowEl = { addEventListener: (t: string, fn: (ev: unknown) => void) => { rowListeners.set(t, fn); }, removeEventListener: (t: string) => { rowListeners.delete(t); } };
   let preventedShift = false;
-  let capturedMods: unknown = null;
-  const detachRow = web.attachRowWebHandlers(rowEl, { onMouseDownModifiers: (keys) => { capturedMods = keys; } });
+  let capturedMods: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean } | null = null;
+  const detachRow = web.attachRowWebHandlers(rowEl, { onMouseDownModifiers: (keys) => { capturedMods = { ...keys }; } });
   rowListeners.get("mousedown")?.({ button: 0, shiftKey: true, ctrlKey: false, metaKey: true, target: null, preventDefault: () => { preventedShift = true; }, stopPropagation: () => {}, clientX: 0, clientY: 0 });
   detachRow();
   assert.equal(preventedShift, true);
